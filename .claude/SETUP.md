@@ -21,11 +21,11 @@
 | File | Purpose |
 |------|---------|
 | `.mcp.json` | Cerid KB MCP at `http://localhost:8888/mcp/sse` (26 `pkb_*` tools) -- Claude Code runs on the host so `localhost` is correct here |
-| `.claude/settings.json` | Hooks config (session-start, safety-check, pythonlint, stop-verify) |
+| `.claude/settings.json` | Hooks config (session-start, safety-check, correction-detect, stop-verify) |
 | `.claude/hooks/session-start.sh` | SessionStart -- Docker + MCP + GUI health check |
 | `.claude/hooks/safety-check.sh` | PreToolUse/Bash -- blocks destructive commands |
-| `.claude/hooks/stop-verify.sh` | Stop -- ruff + mypy for `src/mcp/`, eslint + `tsc -b` for `src/web/`, once per turn when matching files changed |
-| `.claude/hooks/pythonlint.sh` | PostToolUse/Edit\|Write -- `ruff check` for `.py` in `src/mcp/` |
+| `.claude/hooks/stop-verify.sh` | Stop -- runs the checks in `.claude/stop-verify.checks` (ruff + mypy for `src/mcp/`, eslint + `tsc -b` for `src/web/`) when matching files changed; blocks until green |
+| `.claude/hooks/correction-detect.sh` | UserPromptSubmit -- stubs a correction into the gitignored `tasks/.lessons-inbox.md` |
 | `.claude/commands/` | Custom commands: stack, test, sync, lock |
 | `.claude/launch.json` | Dev server configs (cerid-web, react-gui, marketing) |
 | `.claude/agents/kb-curator.md` | Opus subagent for KB schema-aware curation, dedup, and cross-store consistency checks |

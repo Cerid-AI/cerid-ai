@@ -1,0 +1,3 @@
+# stop-verify checks: <path-regex> TAB <working-dir> TAB <command> (format: hooks/stop-verify.sh)
+src/mcp/.*\.py$	.	.venv/bin/ruff check src/mcp/ && .venv/bin/mypy src/mcp/
+src/web/.*\.(ts|tsx|js|mjs|json)$	src/web	npx eslint . && npx tsc -b

@@ -70,26 +70,6 @@ else
   done
 fi
 
-# Global MCP server check
-MISSING_MCP=()
-CLAUDE_JSON="$HOME/.claude.json"
-if [ -f "$CLAUDE_JSON" ]; then
-  for server in context7 github-mcp; do
-    if ! grep -q "\"$server\"" "$CLAUDE_JSON" 2>/dev/null; then
-      MISSING_MCP+=("$server")
-    fi
-  done
-fi
-
-if [ ${#MISSING_MCP[@]} -eq 0 ]; then
-  echo "MCP servers: context7 + github-mcp installed"
-else
-  echo "⚠️  Missing MCP servers (run: bash ~/dotfiles/install.sh):"
-  for m in "${MISSING_MCP[@]}"; do
-    echo "   - $m"
-  done
-fi
-
 echo "=== End Status ==="
 
 # Always succeed — don't block session start
