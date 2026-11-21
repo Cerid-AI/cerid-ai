@@ -203,6 +203,12 @@ class Ctx:
         self.project_real = os.path.realpath(project) if project else None
 
 
+def norm(p):
+    # POSIX normpath keeps a leading "//"; collapse it so "//Users/x" classifies like "/Users/x".
+    p = os.path.normpath(p)
+    return "/" + p.lstrip("/") if p.startswith("/") else p
+
+
 def depth(p):
     return 0 if p == "/" else p.count("/")
 
@@ -239,18 +245,25 @@ def target_class(t, ctx):
         return None, None
     if DOT_FORM.fullmatch(t):
         return "project", t
-    if t == "~" or t.startswith("~/"):
-        t = HOME + t[1:]
+    if t.startswith("~"):
+        t = os.path.expanduser(t)
+        if t.startswith("~"):
+            return "system", f"{t} (unresolved home directory)"
     m = VAR_HEAD.match(t)
     if m:
         name, rest = m.group(1) or m.group(2), m.group(3)
         if name == "HOME":
             t = HOME + rest
-        elif rest in ("/", "/*", "/.*"):
-            return "system", f"${name}{rest} (wipes / when ${name} is empty)"
+        elif name == "PWD" and ctx.cwd is not None:
+            t = ctx.cwd + rest
+        elif rest in ("", "/", "/*", "/.*"):
+            # A bare or trailing-slash variable is unknowable here and wipes / or the cwd when empty.
+            return "system", f"${name}{rest} (unknown until run; spell the path out)"
         else:
             return None, None
-    if "$" in t or "`" in t:
+    if "`" in t or "$(" in t:
+        return "system", f"{t} (command substitution; spell the path out)"
+    if "$" in t:
         return None, None
     if not t.startswith("/"):
         if ctx.cwd is None:
@@ -259,13 +272,13 @@ def target_class(t, ctx):
     parts = t.split("/")
     for k, comp in enumerate(parts):
         if GLOB.search(comp):
-            prefix = os.path.normpath("/".join(parts[:k]) or "/")
+            prefix = norm("/".join(parts[:k]) or "/")
             last = k == len(parts) - 1 or all(not x for x in parts[k + 1:])
             if last and comp not in ("*", ".*"):
                 return None, None
             c = classify(prefix, ctx)
             return (c, t) if c else (None, None)
-    p = os.path.normpath(t)
+    p = norm(t)
     c = classify(p, ctx)
     return (c, p) if c else (None, None)
 
