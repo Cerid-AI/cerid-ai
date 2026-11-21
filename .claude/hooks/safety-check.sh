@@ -263,7 +263,10 @@ def target_class(t, ctx):
             r = norm("/" + rest) if rest else ""
             if r in ("", "/") or (r.count("/") == 1 and GLOB.search(r)):
                 return "system", f"${name}{rest} (unknown until run; spell the path out)"
-            return None, None
+            if name != "PWD" or ctx.cwd is None:
+                return None, None
+            # $PWD is also judged at the cwd this hook tracks; either reading can block.
+            t = ctx.cwd + rest
     if "$" in t:
         return None, None
     if not t.startswith("/"):
