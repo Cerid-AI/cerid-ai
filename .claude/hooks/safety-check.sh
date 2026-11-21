@@ -249,20 +249,21 @@ def target_class(t, ctx):
         t = os.path.expanduser(t)
         if t.startswith("~"):
             return "system", f"{t} (unresolved home directory)"
+    if "`" in t or "$(" in t:
+        return "system", f"{t} (command substitution; spell the path out)"
     m = VAR_HEAD.match(t)
     if m:
         name, rest = m.group(1) or m.group(2), m.group(3)
         if name == "HOME":
             t = HOME + rest
-        elif name == "PWD" and ctx.cwd is not None:
-            t = ctx.cwd + rest
-        elif rest in ("", "/", "/*", "/.*"):
-            # A bare or trailing-slash variable is unknowable here and wipes / or the cwd when empty.
-            return "system", f"${name}{rest} (unknown until run; spell the path out)"
         else:
+            # Unknown until run. Judge the worst case, the variable empty: a remainder that
+            # normalises to / or to a glob directly under / wipes the root (or, for a bare
+            # $VAR, whatever it names).
+            r = norm("/" + rest) if rest else ""
+            if r in ("", "/") or (r.count("/") == 1 and GLOB.search(r)):
+                return "system", f"${name}{rest} (unknown until run; spell the path out)"
             return None, None
-    if "`" in t or "$(" in t:
-        return "system", f"{t} (command substitution; spell the path out)"
     if "$" in t:
         return None, None
     if not t.startswith("/"):
