@@ -1,14 +1,30 @@
-# CLAUDE.md - Cerid AI (public repository)
+# Cerid AI (public repository)
 
-Estate direction: `~/dotfiles/docs/estate-direction.md`. This repo is the public offering: the software a person runs on their own machine. It is not a store and not a product roadmap. cerid.ai does not sell a subscription or issue a license key. A note about the work goes to hello@cerid.ai.
+The software a person runs on their own machine: a self-hosted, privacy-first AI knowledge companion. It is not a store and not a product roadmap; cerid.ai does not sell a subscription or issue a license key. A note about the work goes to hello@cerid.ai.
 
-## Project Overview
+<!-- estate-core:begin -->
+## Estate core
 
-Cerid AI is a self-hosted, privacy-first AI Knowledge Companion. RAG-powered retrieval, intelligent agents, and an extensible SDK. Licensed FSL-1.1-ALv2 (source-available, becomes Apache-2.0 at two years); the SDKs and client integrations are Apache-2.0 and the plugin trees are BUSL-1.1 — see [`CONTRIBUTING.md`](CONTRIBUTING.md#license) for the per-path table.
+Shared by every repository and by both Claude Code and Grok Build. Anneal workers see only this repository's `CLAUDE.md`, so these rules are repeated here on purpose.
 
-**Version:** 1.0.10 | **Changes:** [`CHANGELOG.md`](CHANGELOG.md) | **Docs:** [`docs/`](docs/) | **SDK:** [`docs/SDK_GUIDE.md`](docs/SDK_GUIDE.md) | **Conventions:** [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md)
+- **Purpose.** Development here serves one household and one operator, not a market. Each repository owns its own facts. Read the owner; do not copy its data or grow a second copy of its job. If a change serves no owner's purpose, stop and say so.
+- **Act, inside authority.** Solve for yes: find the route and take it, and when none exists, name the missing tool, grant or decision. When something is broken, repair it with the access you hold, verify, and escalate once with what you tried. Ask first only for money, an outward send (mail, post, publish, a push or merge to a remote), a destructive or irreversible act, personal data leaving the machine, or a house or git write outside the grant you were given.
+- **No AI attribution** in commits, PR titles or bodies, issue comments, code comments, or committed files: no `Co-Authored-By` trailer, no "generated with" line. Naming a path such as `CLAUDE.md` or `.claude/` is ordinary subject matter.
+- **Delivery.** Work is not done until it is committed. Commit verified work without asking, staging only the files the task changed. Batch a loop or poll into one commit. Never push or merge to a remote without the operator's yes for that push, and push only through the repository's push path, never with `--no-verify`.
+- **Verify.** Read code before describing it; grep before trusting a remembered path or flag. Run this repository's checks before calling work done, and say so plainly when there are none. A failing check is reported as failing.
+- **Scope.** Change what the task needs. A bug fix touches the bug; a refactor removes the root duplication. No drive-by cleanup, speculative abstraction, back-compat shim, or comment that narrates a change.
+- **Inference ladder.** Script first, then the local model server on `:11434` (roles small, default, heavy), then a subscription model. Always send `num_predict` and treat `done_reason: "length"` as a failure. Escalate a local result only on a failed mechanical check (schema, test, empty or truncated output), never on the model's own say-so. Security judgements, final review verdicts and shipped code stay with the subscription model.
+- **Corrections become mechanisms.** Fix the cause in code, then guard it with a test or hook, then skill text. A rule worth keeping is one line in this file. `tasks/lessons.md` is a short inbox, not a journal.
+- **Task files.** `tasks/todo.md` holds open work only, as `- [ ]` lines (the Hub counts them). Delete finished items, since git keeps the history, and never log loop iterations there.
+<!-- estate-core:end -->
 
-## Quick Start
+## Project overview
+
+RAG-powered retrieval, agents, and an extensible SDK. Licensed FSL-1.1-ALv2 (source-available, becomes Apache-2.0 at two years); the SDKs and client integrations are Apache-2.0 and the plugin trees are BUSL-1.1. The per-path table is in [`CONTRIBUTING.md`](CONTRIBUTING.md#license).
+
+Changes: [`CHANGELOG.md`](CHANGELOG.md) · Docs: [`docs/`](docs/) · SDK: [`docs/SDK_GUIDE.md`](docs/SDK_GUIDE.md) · Conventions: [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md). The version is in `pyproject.toml`.
+
+## Quick start
 
 ```bash
 cp .env.example .env                        # configure (set OPENROUTER_API_KEY)
@@ -31,11 +47,11 @@ curl http://localhost:8888/health           # verify
 | Ollama | 11434 | — | `ollama` compose profile only |
 | SearXNG | 8080 | — | `searxng` compose profile only |
 
-Every published port binds `127.0.0.1` by default — `CERID_BIND_ADDR` widens that, deliberately and never by accident. Each port is overridable (`CERID_PORT_MCP`, `CERID_PORT_GUI`, …).
+Every published port binds `127.0.0.1` by default; `CERID_BIND_ADDR` widens that, deliberately and never by accident. Each port is overridable (`CERID_PORT_MCP`, `CERID_PORT_GUI`, …).
 
-Chat + smart-router traffic goes straight from `core/utils/llm_client.py` to OpenRouter. No proxy layer.
+Chat and smart-router traffic goes straight from `core/utils/llm_client.py` to OpenRouter. There is no proxy layer.
 
-## Key Patterns
+## Key patterns
 
 | Concern | Pattern | Location |
 |---------|---------|----------|
@@ -48,18 +64,18 @@ Chat + smart-router traffic goes straight from `core/utils/llm_client.py` to Ope
 | NLI entailment | `nli_entailment()` | `core/utils/nli.py` |
 | Swallowed-error observability | `log_swallowed_error(module, exc)` | `core/utils/swallowed.py` |
 
-**Rules:**
+Rules:
 - Typed errors only (`CeridError` subclasses). No `raise HTTPException` in business logic.
 - `@require_feature()` is the only tier gate. No inline tier checks.
-- Constants in `config/constants.py`. No magic numbers.
-- Every `except` must log + degrade or raise typed error.
-- HTTP client is `httpx` everywhere — `requests` is not a dependency.
+- Constants live in `config/constants.py`. No magic numbers.
+- Every `except` logs and degrades, or raises a typed error.
+- The HTTP client is `httpx` everywhere; `requests` is not a dependency.
 
 ## Local inference: tier, profile, priority
 
 Three separate mechanisms. They are easy to conflate and they answer different questions.
 
-**Tier — what hardware is here.** `detect_embedding_provider()` picks the embedding/rerank backend at startup:
+**Tier: what hardware is here.** `detect_embedding_provider()` picks the embedding and rerank backend at startup:
 
 | Tier | Provider | When |
 |------|----------|------|
@@ -73,49 +89,36 @@ bash scripts/install-sidecar.sh                        # install GPU sidecar
 python scripts/cerid-sidecar.py                        # run sidecar (outside Docker)
 ```
 
-**Profile — what routing defaults suit that hardware.** `CERID_ENVIRONMENT_PROFILE` is `cloud-first`, `hybrid`, or `local-only` (`config/environment_profiles.py`, documented in [`docs/ENVIRONMENT_PROFILES.md`](docs/ENVIRONMENT_PROFILES.md)). An operator-pinned value always wins over the profile's default. Without a cloud key, or under Private Mode L1 and above, the profile degrades to `local-only` — at settings load *and* again at call time, because the key can go away between the two. `INTERNAL_LLM_MODEL_BACKGROUND` names a smaller model for background stages.
+**Profile: what routing defaults suit that hardware.** `CERID_ENVIRONMENT_PROFILE` is `cloud-first`, `hybrid`, or `local-only` (`config/environment_profiles.py`, documented in [`docs/ENVIRONMENT_PROFILES.md`](docs/ENVIRONMENT_PROFILES.md)). An operator-pinned value always wins over the profile's default. Without a cloud key, or under Private Mode L1 and above, the profile degrades to `local-only`, at settings load and again at call time, because the key can go away between the two. `INTERNAL_LLM_MODEL_BACKGROUND` names a smaller model for background stages.
 
-**Priority — who gets the local model first.** `_PriorityGate` (`core/utils/internal_llm.py`) admits interactive stages — chat, memory extraction, claim extraction, MCP tools — ahead of ingest, streaming included. The interactive and background lists are derived from one classification in `config/stage_profiles.py` so they cannot drift apart.
+**Priority: who gets the local model first.** `_PriorityGate` (`core/utils/internal_llm.py`) admits interactive stages (chat, memory extraction, claim extraction, MCP tools) ahead of ingest, streaming included. The interactive and background lists derive from one classification in `config/stage_profiles.py`, so they cannot drift apart.
 
 A boot-time probe (`probe_local_throughput`, `utils/inference_config.py`) measures the local chat model's real prompt and generation rates and derives the per-function expectations shown in the setup wizard and Settings → System. It is retaken on every recheck, and a probe taken under load never overwrites a quiet one.
 
-On a Mac with an AMD discrete GPU (where stock Ollama stays CPU-bound), use
-[quenchforge](https://github.com/Cerid-AI/quenchforge) — an Ollama- and
-OpenAI-compatible inference server tuned for exactly that hardware:
-`brew install cerid-ai/tap/quenchforge`. Cerid talks to it on the standard
-`:11434` port with no configuration changes.
+On a Mac with an AMD discrete GPU (where stock Ollama stays CPU-bound), use [quenchforge](https://github.com/Cerid-AI/quenchforge), an Ollama- and OpenAI-compatible inference server tuned for that hardware: `brew install cerid-ai/tap/quenchforge`. Cerid talks to it on the standard `:11434` port with no configuration changes.
 
-On an Apple-silicon Mac, `stacks/mlx-inference/install.sh --write-env .env`
-installs the MLX server: the same Ollama and OpenAI APIs on `:11434`, models
-picked by memory, tool calling, and a launchd agent. Manual:
-[`stacks/mlx-inference/README.md`](stacks/mlx-inference/README.md).
+On an Apple-silicon Mac, `stacks/mlx-inference/install.sh --write-env .env` installs the MLX server: the same Ollama and OpenAI APIs on `:11434`, models picked by memory, tool calling, and a launchd agent. Manual: [`stacks/mlx-inference/README.md`](stacks/mlx-inference/README.md).
 
-## Dependency Strategy
+## Dependencies
 
-43 direct runtime dependencies in `src/mcp/requirements.txt`. Each pin carries a comment saying *why* it sits where it does (CVE floor, license constraint, API break) — preserve that comment when you move a pin. Lock files are generated: edit `requirements.txt`, then `make lock-python`.
+Direct runtime dependencies are in `src/mcp/requirements.txt`. Each pin carries a comment saying why it sits where it does (CVE floor, license constraint, API break); preserve that comment when you move a pin. Lock files are generated: edit `requirements.txt`, then `make lock-python`.
 
-**Optional extras (not installed by default):**
+Optional extras (not installed by default):
 ```bash
 pip install pytesseract Pillow    # OCR plugin (+ apt install tesseract-ocr)
 pip install bcrypt PyJWT          # Multi-user JWT auth (CERID_MULTI_USER=true)
 ```
 
-**Protected dependencies (do NOT remove):**
-- `langgraph` — the real conditional routing graph in `app/agents/triage.py`, not a wrapper
-- `pandas` — CSV enrichment in `app/parsers/structured.py` (auto-delimiter, encoding fallback, `df.describe()`)
-- `react-syntax-highlighter` — PrismLight with the registered language set (~200KB runtime chunk)
+Protected dependencies, which look removable and are not:
+- `langgraph`: the real conditional routing graph in `app/agents/triage.py`, not a wrapper
+- `pandas`: CSV enrichment in `app/parsers/structured.py` (auto-delimiter, encoding fallback, `df.describe()`)
+- `react-syntax-highlighter`: PrismLight with the registered language set (~200KB runtime chunk)
 
-## SDK (22 routes at /sdk/v1/)
+## SDK, MCP tools, plugins
 
-See [`docs/SDK_GUIDE.md`](docs/SDK_GUIDE.md). The contract is [`docs/openapi-sdk-v1.json`](docs/openapi-sdk-v1.json), generated by `scripts/gen_sdk_openapi.py` and re-checked by `make drift-check`. The wire version is `1.5.0` (`src/mcp/app/routers/sdk_version.py`). The client libraries wrap 20 of the routes. Voice-note upload and the webhook receiver stay HTTP-only.
-
-## MCP Tools (62)
-
-Most tools register through `@register_tool` in `app/tool_registry.py`, with implementations under `app/mcp_tools/`; the remainder are the legacy `MCP_TOOLS` list in `app/tools.py`. `tools/list` at the MCP handshake is the always-current inventory — `docs/API_REFERENCE.md` is representative, not exhaustive. `test_tool_inventory_matches_the_shipped_palette` pins the names in `CORE_TOOL_NAMES`, so a tool cannot appear or disappear without that test and the count in this file changing together.
-
-## Plugin System (5 types)
-
-Base classes in `src/mcp/plugins/base.py`, all extending `CeridPlugin`: `ParserPlugin`, `AgentPlugin`, `ToolPlugin`, `ConnectorPlugin`, `SyncBackendPlugin`. Bundled plugins live under `plugins/`. See [`docs/PLUGIN_DEVELOPMENT.md`](docs/PLUGIN_DEVELOPMENT.md).
+- **SDK (`/sdk/v1`).** See [`docs/SDK_GUIDE.md`](docs/SDK_GUIDE.md). The contract is [`docs/openapi-sdk-v1.json`](docs/openapi-sdk-v1.json), generated by `scripts/gen_sdk_openapi.py` and re-checked by `make drift-check`. The wire version lives in `src/mcp/app/routers/sdk_version.py`. The client libraries wrap the routes except voice-note upload and the webhook receiver, which stay HTTP-only.
+- **MCP tools.** Most register through `@register_tool` in `app/tool_registry.py`, with implementations under `app/mcp_tools/`; the rest are the legacy `MCP_TOOLS` list in `app/tools.py`. `tools/list` at the MCP handshake is the always-current inventory; `docs/API_REFERENCE.md` is representative, not exhaustive. `test_tool_inventory_matches_the_shipped_palette` pins the names in `CORE_TOOL_NAMES`, so a tool cannot appear or disappear without that test changing.
+- **Plugins.** Base classes in `src/mcp/plugins/base.py`, all extending `CeridPlugin`: `ParserPlugin`, `AgentPlugin`, `ToolPlugin`, `ConnectorPlugin`, `SyncBackendPlugin`. Bundled plugins live under `plugins/`. See [`docs/PLUGIN_DEVELOPMENT.md`](docs/PLUGIN_DEVELOPMENT.md).
 
 ## Tests and local gates
 
@@ -126,8 +129,9 @@ make test            # backend suite, fast tier
 make test-all        # the whole suite, no marker filter, eval tier included
 make ci-local        # ruff + mypy + import contracts + tests + eslint/tsc/vitest + secrets + supply-chain guard
 make drift-check     # generated docs and manifests match their generators (NOT in ci-local)
-make prepush         # FULL parity with remote CI — run this before every push
-make mutation-check  # do the tests DETECT faults? survivors are blind spots, not percentages
+make prepush         # full parity with remote CI; run this before every push
+make mutation-check  # do the tests detect faults? survivors are blind spots, not percentages
+make push            # validates first, then pushes (scripts/safe-push.sh)
 ```
 
 Without a venv, the backend suite runs in Docker:
@@ -143,17 +147,12 @@ cd src/web && npx vitest run      # frontend
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md); security policy in [`SECURITY.md`](SECURITY.md).
 
-**Sync points when making changes:**
-- New MCP tool → `@register_tool` in `app/tool_registry.py` (implementation under `app/mcp_tools/`) + tool count in README + the floor in `test_mcp_tool_schema_fidelity.py`
-- New endpoint → `main.py` + `docs/API_REFERENCE.md`; SDK routes also regenerate `docs/openapi-sdk-v1.json`
-- New env var → `settings.py` + `.env.example` (generated by `scripts/gen_env_example.py` — `make drift-check` catches a missed one)
-- Python deps → `requirements.txt` then `make lock-python`
+Sync points when making changes:
+- New MCP tool → `@register_tool` in `app/tool_registry.py` (implementation under `app/mcp_tools/`), the tool count in README, and the floor in `test_mcp_tool_schema_fidelity.py`
+- New endpoint → `main.py` and `docs/API_REFERENCE.md`; SDK routes also regenerate `docs/openapi-sdk-v1.json`
+- New env var → `settings.py` and `.env.example` (generated by `scripts/gen_env_example.py`; `make drift-check` catches a missed one)
+- Python deps → `requirements.txt`, then `make lock-python`
 
-## CI (12 jobs)
+## CI
 
-`changes`, `lint`, `typecheck`, `test` (20% coverage floor), `security`, `lock-sync`, `frontend`, `license-scan`, `sdk-contract`, `packages`, `docker`, `ci-ok`. A separate `supply-chain-guard` workflow is a required check on `main`; the SDK release workflows publish the Python and TypeScript clients.
-
-All run on `pull_request` and on `push: main`. No merge queue is configured on
-this repository, so nothing may be scheduled onto `merge_group` alone —
-`scripts/lint-ci-gate-shape.py` fails a job that is reachable only that way,
-and pins the rest of the workflow's shape. See `CONTRIBUTING.md` (CI gates).
+`.github/workflows/ci.yml`, aggregated by the `ci-ok` job; a separate `supply-chain-guard` workflow is a required check on `main`, and the SDK release workflows publish the Python and TypeScript clients. Every gate runs on `pull_request` and on `push: main`. No merge queue is configured on this repository, so nothing may be scheduled onto `merge_group` alone: `scripts/lint-ci-gate-shape.py` fails a job reachable only that way and pins the rest of the workflow's shape. See `CONTRIBUTING.md` (CI gates).
