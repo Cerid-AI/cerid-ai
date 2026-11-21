@@ -219,6 +219,8 @@ def _get_artifact_props(driver, artifact_id: str) -> dict:
 # Layer 3 tests
 # ---------------------------------------------------------------------------
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestFrontmatterTagsToNeo4j:
     def test_tags_create_tagged_with_edges(self, neo4j_driver):
         """Ingesting an artifact whose frontmatter has ``tags: [foo, bar]``
@@ -247,6 +249,8 @@ class TestFrontmatterTagsToNeo4j:
             _cleanup(neo4j_driver, artifact_ids=[aid], pending_names=[])
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestFrontmatterAliasesResolvePending:
     def test_alias_promotes_pending_artifact(self, neo4j_driver):
         """If ``[[Foo]]`` was written by an earlier ingest (creating a
@@ -307,6 +311,8 @@ class TestFrontmatterAliasesResolvePending:
             _cleanup(neo4j_driver, artifact_ids=ids, pending_names=["Foo"])
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestCustomCeridProperties:
     def test_cerid_custom_keys_land_as_node_properties(self, neo4j_driver):
         """``cerid:priority: high`` in frontmatter should land as
@@ -333,6 +339,8 @@ class TestCustomCeridProperties:
             _cleanup(neo4j_driver, artifact_ids=[aid], pending_names=[])
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestNoFrontmatterRegression:
     def test_artifact_without_frontmatter_creates_cleanly(self, neo4j_driver):
         """An artifact with no frontmatter ingests cleanly — no extra

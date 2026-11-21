@@ -795,6 +795,8 @@ def _cleanup(driver: Any, artifact_ids: list[str]) -> None:
             )
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestHasAttachmentEdge:
     def test_edge_created_between_parent_and_child(self, neo4j_driver):
         from app.db.neo4j.relationships import write_has_attachment

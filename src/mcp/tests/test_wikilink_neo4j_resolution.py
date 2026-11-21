@@ -144,6 +144,8 @@ def _make_artifact(driver, *, filename: str) -> str:
 # Tests
 # ---------------------------------------------------------------------------
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestBrokenWikilink:
     def test_creates_pending_artifact(self, neo4j_driver):
         """Wikilink to an unknown target creates a PendingArtifact with
@@ -181,6 +183,8 @@ class TestBrokenWikilink:
             )
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestResolveOnLaterIngest:
     def test_pending_artifact_promoted_when_target_lands(self, neo4j_driver):
         src_id = _make_artifact(neo4j_driver, filename="src2.md")
@@ -263,6 +267,8 @@ class TestResolveOnLaterIngest:
             _cleanup(neo4j_driver, artifact_ids=ids, pending_names=["Shared"])
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestResolvedOnFirstIngest:
     def test_existing_target_creates_direct_edge_no_pending(self, neo4j_driver):
         """When the target artifact already exists, no PendingArtifact
@@ -293,6 +299,8 @@ class TestResolvedOnFirstIngest:
             )
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestDeleteRevertsInboundWikilinksToPending:
     """AF-068 — deleting a wikilink target must revert inbound edges to a
     PendingArtifact placeholder, so a later re-ingest of a same-named note
@@ -391,6 +399,8 @@ class TestDeleteRevertsInboundWikilinksToPending:
             _cleanup(neo4j_driver, artifact_ids=[], pending_names=["Lonely"])
 
 
+# Writes to a live Neo4j when NEO4J_PASSWORD is set; off the push path (estate rule).
+@pytest.mark.integration
 class TestEmbedRelationship:
     def test_embed_writes_embeds_edge_type(self, neo4j_driver):
         """``![[…]]`` writes an ``EMBEDS`` edge, not ``WIKILINKS_TO``."""
