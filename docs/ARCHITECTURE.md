@@ -48,9 +48,9 @@ React GUI talks to MCP directly (CORS `*`). Chat + smart-router traffic routes t
 cerid-ai-internal/
 ├── CLAUDE.md                # Agent directives (under 150 lines post-Sprint H)
 ├── docker-compose.yml       # Unified root compose
-├── .env.age / .env.example  # Encrypted secrets / template
+├── .env.example             # Env template
 ├── Makefile                 # lock-python, install-hooks, deps-check, preservation-check
-├── scripts/                 # start-cerid.sh, validate-env.sh, sync-repos.py, gen_*
+├── scripts/                 # start-cerid.sh, validate-env.sh, gen_*
 ├── docs/                    # ARCHITECTURE.md (this), API_REFERENCE.md, SYNC_PROTOCOL.md,
 │                            # PRESERVATION.md, CONVENTIONS.md, ROUTER_REGISTRY.md
 ├── plugins/                 # BUSL-1.1 pro-tier plugins
@@ -64,8 +64,8 @@ cerid-ai-internal/
 │   │   ├── routing/         # Smart router, model providers
 │   │   └── utils/           # Embeddings, circuit breaker, LLM client, temporal, diversity, text, etc.
 │   ├── app/                 # Application layer (concrete implementations)
-│   │   ├── routers/         # ~77 router modules (count drifts — ls src/mcp/app/routers/)
-│   │   ├── agents/          # Orchestration wrappers: assembler, curator, decomposer, memory,
+│   │   ├── routers/         # Router modules (count drifts — ls src/mcp/app/routers/)
+│   │   ├── agents/          # Orchestration wrappers: curator, memory,
 │   │   │                    #                        retrieval_orchestrator, templates, triage,
 │   │   │                    #                        hallucination/{confidence, verdict_parsing, ...}
 │   │   ├── stores/          # ChromaVectorStore, Neo4jGraphStore, RedisCacheStore (internal-only)
@@ -89,10 +89,10 @@ cerid-ai-internal/
 │   │   ├── integration/     # Preservation harness of integration invariants (I1-I8)
 │   │   └── test_*.py        # 4,800+ Python tests
 │   └── requirements.txt/.lock   # Python deps
-├── src/web/                 # React GUI (React 19, Vite 7, Tailwind v4, shadcn/ui)
+├── src/web/                 # React GUI (React 19, Vite 8, Tailwind v4, shadcn/ui)
 │   ├── src/components/      # chat/, kb/, settings/, monitoring/, audit/, memories/, ui/
 │   ├── src/hooks/           # use-chat, use-verification-orchestrator, use-kb-context, ...
-│   ├── src/contexts/        # Settings, KBInjection, Conversations, Auth
+│   ├── src/contexts/        # Auth, Conversations, KBInjection, Navigation
 │   ├── src/lib/             # types.ts, api/, model-router.ts, canonical-claim alignment
 │   └── src/__tests__/       # 2,700+ frontend tests
 ├── packages/desktop/        # Electron desktop app (internal-only)

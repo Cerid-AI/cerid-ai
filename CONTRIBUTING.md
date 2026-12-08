@@ -39,7 +39,7 @@ PYTHONPATH=src/mcp pytest src/mcp/tests/ -v        # 4,800+ Python tests
 # Frontend
 cd src/web
 npm install
-npm run typecheck                                  # tsc --noEmit
+npx tsc -b                                         # typecheck (make typecheck-frontend)
 npx eslint .
 npx vitest run                                     # 2,700+ frontend tests
 
@@ -67,8 +67,8 @@ src/mcp/                       FastAPI backend (Python 3.12)
 │   ├── retrieval/             BM25, reranker, semantic cache, query decomposition
 │   └── utils/                 Embeddings, circuit breaker, LLM client, NLI, …
 ├── app/                       Application layer (imports core + framework code)
-│   ├── routers/               62 FastAPI routers (new endpoints go here)
-│   ├── agents/                Orchestration wrappers (assembler, curator, triage, …)
+│   ├── routers/               64 FastAPI routers (new endpoints go here)
+│   ├── agents/                Orchestration wrappers (curator, triage, memory, …)
 │   ├── db/neo4j/              The only Neo4j code path (artifacts, memory, schema,
 │   │                          relationships, taxonomy, users, agents, migrations/)
 │   ├── services/              ingestion.py (ingest_content, ingest_file, dedup)
@@ -77,10 +77,10 @@ src/mcp/                       FastAPI backend (Python 3.12)
 ├── config/                    settings.py, features.py, taxonomy.py, providers.py
 └── tests/                     4,800+ Python tests + integration/ (preservation harness)
 
-src/web/src/                   React 19 + Vite 7 + Tailwind v4 + shadcn/ui
+src/web/src/                   React 19 + Vite 8 + Tailwind v4 + shadcn/ui
 ├── components/                chat/, kb/, monitoring/, settings/, audit/, memories/
 ├── hooks/                     use-chat, use-verification-orchestrator, use-kb-context
-├── contexts/                  Settings, KBInjection, Conversations, Auth
+├── contexts/                  Auth, Conversations, KBInjection, Navigation
 └── __tests__/                 2,700+ frontend tests
 ```
 
