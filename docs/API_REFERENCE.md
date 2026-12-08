@@ -264,7 +264,7 @@ Monitors `.md` files only. Uses `/ingest` (text endpoint) since the vault isn't 
 
 ## Agent Workflows
 
-### Query Agent (`agents/query_agent.py`)
+### Query Agent (`core/agents/query_agent.py`)
 
 Multi-domain search with LLM-powered reranking and intelligent context assembly.
 
@@ -310,10 +310,10 @@ When `rag_mode` is `"smart"` or `"custom_smart"`, the response includes:
 - `rerank_results()` — Cross-encoder (ONNX) relevance reranking (falls back to embedding sort)
 - `assemble_context()` — Build context within token budget
 - `agent_query()` — Main orchestration function
-- `orchestrated_query()` — Unified orchestrator wrapping agent_query + memory recall + external separation (in `agents/retrieval_orchestrator.py`)
-- `self_rag_enhance()` — Iterative claim verification and targeted retrieval refinement (in `agents/self_rag.py`)
+- `orchestrated_query()` — Unified orchestrator wrapping agent_query + memory recall + external separation (in `app/agents/retrieval_orchestrator.py`)
+- `self_rag_enhance()` — Iterative claim verification and targeted retrieval refinement (in `core/agents/self_rag.py`)
 
-### Triage Agent (`agents/triage.py`)
+### Triage Agent (`app/agents/triage.py`)
 
 LangGraph-orchestrated file ingestion pipeline with conditional routing.
 
@@ -338,7 +338,7 @@ curl -X POST http://localhost:8888/agent/triage/batch \
   -d '{"files": [{"file_path": "/archive/inbox/a.pdf"}, {"file_path": "/archive/coding/b.py"}]}'
 ```
 
-### Rectification Agent (`agents/rectify.py`)
+### Rectification Agent (`core/agents/rectify.py`)
 
 Knowledge base health monitoring and conflict resolution.
 
@@ -365,7 +365,7 @@ curl -X POST http://localhost:8888/agent/rectify \
   -d '{"auto_fix": true, "stale_days": 60}'
 ```
 
-### Audit Agent (`agents/audit.py`)
+### Audit Agent (`core/agents/audit.py`)
 
 Operation tracking, cost estimation, and usage analytics from the Redis audit trail.
 
@@ -382,7 +382,7 @@ curl -X POST http://localhost:8888/agent/audit \
   -d '{"reports": ["activity", "costs"], "hours": 48}'
 ```
 
-### Maintenance Agent (`agents/maintenance.py`)
+### Maintenance Agent (`core/agents/maintenance.py`)
 
 Comprehensive system health checks and automated cleanup.
 
@@ -591,7 +591,7 @@ make deps-check
 
 ## Extensibility
 
-- **Parsers:** Registry pattern in `utils/parsers.py`. PDF uses pdfplumber (structure-aware). Add Docling later for OCR via `@register_parser`.
+- **Parsers:** Registry pattern in `app/parsers/registry.py`. PDF uses pdfplumber (structure-aware). Add Docling later for OCR via `@register_parser`.
 - **Domains:** Add to `config.DOMAINS` list. Neo4j nodes auto-created.
 - **File types:** Add to `config.SUPPORTED_EXTENSIONS` + register parser.
 
