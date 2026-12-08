@@ -108,8 +108,8 @@ The judge call costs real money. The default 2% rate over a typical workload yie
 ### Tear-down
 
 ```bash
-make langfuse-down       # stops services, keeps data volume
-make langfuse-purge      # stops services AND drops the data volume
+docker compose -f stacks/langfuse/docker-compose.yml down       # stops services, keeps data volume
+docker compose -f stacks/langfuse/docker-compose.yml down -v    # stops services AND drops the data volume
 ```
 
 A purge is irreversible. Sentry / structlog history is unaffected (different stack).
