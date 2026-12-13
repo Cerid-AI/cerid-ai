@@ -42,28 +42,41 @@ PYTHON_IMAGE="python:3.12-slim"
 PIP_AUDIT_VERSION="2.10.0"
 
 # CVE-2026-45829      Pre-auth code injection in chromadb via trust_remote_code=true. Never set
-#                     anywhere (grep-verified); Chroma binds loopback. Re-eval 2026-11-30 (verified still firing 2026-08-31).
-# CVE-2026-45830      Chroma performs no authorization validation, so ANY authenticated user can. Re-eval 2026-11-30.
+#                     anywhere (grep-verified 2026-12-12); Chroma binds loopback. Re-eval 2027-03-10.
+#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-f4j7-r4q5-qw2c /
+#                     PYSEC-2026-311, affected 1.0.0 through 1.5.9), no fixed release; 1.5.9 is still the
+#                     newest chromadb on PyPI.
+# CVE-2026-45830      Chroma performs no authorization validation, so ANY authenticated user can. Re-eval 2027-03-10.
+#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-2wm9-hf6c-p5cr /
+#                     PYSEC-2026-3813, affected 0.4.17 through 1.5.9), no fixed release; 1.5.9 is still the
+#                     newest chromadb on PyPI. Reach is bounded by the same facts as the
+#                     tenancy entry below: no CHROMA_SERVER_AUTHN_*/AUTHZ_* is set anywhere
+#                     (grep-verified 2026-12-12), so no authenticated principal exists, and Chroma
+#                     publishes on 127.0.0.1 only in both compose files. RESIDUAL, accepted: live if Chroma authn/authz is ever enabled.
 # CVE-2026-45831      read/write/delete another tenant's collections; and SimpleRBACAuthorizationProvider
 #                     checks that a permission is held but never which tenant/database/collection it
 #                     applies to. Both presuppose a deployment with Chroma authn/authz turned on.
 #                     Ours has none: no CHROMA_SERVER_AUTHN_*/AUTHZ_* is set anywhere
-#                     (grep-verified), so no authenticated principal exists to escalate, and the
+#                     (grep-verified 2026-12-12), so no authenticated principal exists to escalate, and the
 #                     server publishes on 127.0.0.1 only in both compose files with no gateway or
 #                     tunnel route to it. Cerid's own tenant isolation does not go through Chroma's
 #                     tenant primitives either — core/context/identity.py fuses tenant_id into the
 #                     `where` clause at the application layer — so neither CVE governs it.
 #                     RESIDUAL, accepted: if Chroma authn is ever enabled, or its native
 #                     tenants/databases are ever adopted, both become live and this entry must be
-#                     re-justified before that ships. No fixed version exists — 1.5.9 is still the
-#                     newest release on PyPI (checked 2026-10-01; no CHROMA_SERVER_AUTHN/AUTHZ
-#                     set anywhere and Chroma still publishes on 127.0.0.1:8001 only).
-#                                                                      Re-eval 2026-11-30 (chromadb release cadence, with CVE-2026-45829).
+#                     re-justified before that ships. Re-evaluated 2026-12-12: still firing on chromadb
+#                     1.5.9 (GHSA-xph7-9rjv-w5fr / PYSEC-2026-3815, affected 0.5.0 through 1.5.9), no fixed
+#                     release; 1.5.9 is still the newest chromadb on PyPI. Re-eval 2027-03-10 (chromadb
+#                     release cadence, with CVE-2026-45829).
 # CVE-2026-45833      Post-auth code injection in chromadb via a malicious model repository with
 #                     trust_remote_code=true on collection update. Same mechanism as CVE-2026-45829
 #                     above and the same basis: trust_remote_code is never set anywhere
-#                     (grep-verified), and the UPDATE_COLLECTION permission it requires only exists
-#                     under an authz provider we do not configure.     Re-eval 2026-11-30 (verified still firing 2026-08-31).
+#                     (grep-verified 2026-12-12), and the UPDATE_COLLECTION permission it requires only
+#                     exists under an authz provider we do not configure. Re-eval 2027-03-10.
+#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-36p7-vc44-83pf /
+#                     PYSEC-2026-3814, affected 0.4.17 through 1.5.9), no fixed release; OSV re-modified it
+#                     2026-12-08 without adding a fix. RESIDUAL, accepted: live if trust_remote_code is ever
+#                     set, or if Chroma authz is ever enabled, before this entry is re-justified.
 IGNORES=(
   CVE-2026-45829
   CVE-2026-45830
