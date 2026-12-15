@@ -102,6 +102,18 @@ if [ ! -f "$ENV_FILE" ] && [ -f "$CERID_ROOT/.env.age" ]; then
     "$CERID_ROOT/scripts/env-unlock.sh"
 fi
 
+# Fresh install: create .env from the template and give it a field-encryption
+# key. Only runs when .env does not exist; an existing .env is never touched.
+if [ ! -f "$ENV_FILE" ] && [ -f "$CERID_ROOT/.env.example" ]; then
+    cp "$CERID_ROOT/.env.example" "$ENV_FILE"
+    echo "Created $ENV_FILE from .env.example"
+    if command -v python3 >/dev/null 2>&1 && [ -f "$CERID_ROOT/src/mcp/utils/encryption_key.py" ]; then
+        if [ "$(python3 "$CERID_ROOT/src/mcp/utils/encryption_key.py" ensure-env "$ENV_FILE")" = "created" ]; then
+            echo "Generated CERID_ENCRYPTION_KEY and wrote it to .env - back it up; losing it makes encrypted values unreadable"
+        fi
+    fi
+fi
+
 if [ ! -f "$ENV_FILE" ]; then
     echo "Error: $ENV_FILE not found. Copy .env.example → .env and fill in values."
     exit 1
@@ -672,21 +684,25 @@ if [[ -n "$CERID_HOST" && "$CERID_HOST" != "localhost" && "$CERID_HOST" != "127.
   fi
 fi
 
-# The web port adds the API key to whatever it forwards, so the sign-in
-# password is what stands between that port and its callers.
+# The web port adds the API key to /api/mcp/* only after a session check.
+# With no password, that session is a cookie issued to the GUI on localhost
+# (or the caller sends the key). A network bind still needs a password: the
+# cookie is not issued for any other host.
 case "${CERID_BIND_ADDR:-127.0.0.1}" in
   127.0.0.1|localhost|::1)
     if [[ -z "${CERID_PORTAL_PASSWORD:-}" ]]; then
-      echo "[net] WARNING: CERID_PORTAL_PASSWORD is not set. The web port (${CERID_PORT_GUI}) has no sign-in:"
-      echo "      any process on this machine can use the API through it."
-      echo "      To require a sign-in, add to .env: CERID_PORTAL_PASSWORD=<password>   (openssl rand -hex 24)"
+      echo "[net] WARNING: CERID_PORTAL_PASSWORD is not set."
+      echo "      The GUI on localhost still works: this port gives it a session cookie."
+      echo "      A bare request to /api/mcp/* on port ${CERID_PORT_GUI} gets 401."
+      echo "      Scripts must send X-API-Key themselves. LAN access needs CERID_PORTAL_PASSWORD."
+      echo "      Generate one with: openssl rand -hex 24"
     fi
     ;;
   *)
     if [[ -z "${CERID_PORTAL_PASSWORD:-}" ]]; then
       echo "[FATAL] Binding to ${CERID_BIND_ADDR} requires CERID_PORTAL_PASSWORD to be set."
       echo "        Refusing to put the web port (${CERID_PORT_GUI}) on the network without a sign-in:"
-      echo "        it adds the API key to every request it forwards."
+      echo "        after sign-in it adds the API key to /api/mcp/*."
       echo "        Generate a password:  openssl rand -hex 24"
       echo "        Then add to .env: CERID_PORTAL_PASSWORD=<password>"
       exit 1
@@ -783,7 +799,16 @@ fi
 # Ensure Docker bind-mount directories exist on the host.
 # If these are missing, Docker creates them as root-owned dirs and services
 # (especially ChromaDB's SQLite) fail with write permission errors.
-mkdir -p "$CERID_ROOT/stacks/infrastructure/data/"{chroma,neo4j,neo4j-logs,redis}
+# shellcheck source=lib/data-root.sh
+source "$CERID_ROOT/scripts/lib/data-root.sh"
+DATA_ROOT="$(cerid_data_root "$CERID_ROOT" "$ENV_FILE")"
+# A configured root that is missing (volume unmounted) stops here: mkdir -p would
+# build a stray empty tree on the boot disk and the stack would start on no data.
+if ! _dr_err="$(cerid_data_root_check "$CERID_ROOT" "$ENV_FILE")"; then
+    echo "ERROR: $_dr_err" >&2
+    exit 1
+fi
+mkdir -p "$DATA_ROOT/chroma" "$DATA_ROOT/neo4j" "$DATA_ROOT/redis"
 
 # Conflict preflight — a container from a DIFFERENT compose project or working
 # dir (e.g. the public mirror run from its own clone) can hold our exact
@@ -828,7 +853,6 @@ detect_port_conflicts "${CERID_PORT_GUI}" "${CERID_PORT_MCP}" "${CERID_PORT_NEO4
 # already bind-mounts a store we'd open (two procs on one Redis AOF / Neo4j store
 # corrupt it). This is the corruption half of the 2026-06-07 cross-wiring; the
 # name half is handled by detect_conflicts above.
-DATA_ROOT="$CERID_ROOT/stacks/infrastructure/data"
 if ! detect_datadir_conflicts "$OUR_PROJECT" "$CERID_ROOT" \
         "$DATA_ROOT/redis" "$DATA_ROOT/neo4j" "$DATA_ROOT/chroma"; then
     if [ -n "$FORCE_FLAG" ]; then
@@ -873,7 +897,7 @@ else
     echo "[legacy] Starting services in 4-step order..."
     if [ "$LIGHTWEIGHT_MODE" = "true" ]; then
         echo "[1/3] Starting Infrastructure (ChromaDB, Redis — Neo4j SKIPPED)..."
-        docker compose -f "$CERID_ROOT/stacks/infrastructure/docker-compose.yml" --env-file "$ENV_FILE" up -d chromadb redis
+        docker compose -f "$CERID_ROOT/stacks/infrastructure/docker-compose.yml" --env-file "$ENV_FILE" up -d chromadb redis redis-exporter
     else
         echo "[1/3] Starting Infrastructure (Neo4j, ChromaDB, Redis)..."
         docker compose -f "$CERID_ROOT/stacks/infrastructure/docker-compose.yml" --env-file "$ENV_FILE" up -d

@@ -118,10 +118,10 @@ export interface DomainNode {
  * Full GET /graph/decomposition payload.
  *
  * A3: no_communities_computed — true when Leiden has never run (zero
- * Community nodes in the graph). Clients MUST render the honest
- * two-tier degradation: Domain → Entity list with inline notice
- * "Clusters appear after the nightly analysis runs".
- * Never invent a fake tree. Distinct from empty_kb (no entities at all).
+ * Community nodes in the graph). Clients render the shared not-computed
+ * notice for Clusters (job community_refresh) above a Domain → Entity
+ * list. Never invent a fake tree. Distinct from empty_kb (no entities
+ * at all).
  */
 export interface DecompositionPayload {
   /**

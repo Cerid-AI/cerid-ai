@@ -28,6 +28,7 @@ import {
   type InstalledKnowledgePack,
 } from "@/lib/api"
 import { useWizardPackInstall } from "@/components/setup/use-wizard-pack-install"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 
 interface KnowledgeLibraryDialogProps {
   open: boolean
@@ -86,7 +87,7 @@ export function KnowledgeLibraryDialog({ open, onOpenChange, onPackInstalled }: 
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["knowledge-packs"] })
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] })
+      invalidateKnowledgeCounts(queryClient)
     },
     onError: (err: Error) => setErrorMessage(err.message),
     onSettled: () => setBusyPackId(null),

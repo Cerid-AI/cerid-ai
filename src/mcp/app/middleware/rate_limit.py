@@ -126,6 +126,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # ids all collapse onto the shared "_default" bucket so rotating the
         # header cannot spawn unbounded per-key state. The resolved client IP
         # is folded into the key so header rotation cannot bypass the limit.
+        # The bucket key is the client id plus the client IP. X-Client-Key is
+        # a credential: it is not read, logged, or used as a metric label.
         client_id = request.headers.get("x-client-id", "gui")
         if client_id in CLIENT_RATE_LIMITS:
             client_limits = CLIENT_RATE_LIMITS[client_id]

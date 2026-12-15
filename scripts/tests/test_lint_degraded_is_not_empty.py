@@ -191,3 +191,53 @@ class TestAllowlist:
         assert live == allow, (
             f"unallowlisted: {sorted(live - allow)}; stale: {sorted(allow - live)}"
         )
+
+
+_HANDLER = (
+    "@router.get('/briefs')\n"
+    "async def {name}():\n"
+    "    try:\n"
+    "        return await load()\n"
+    "    except Exception:\n"
+    "        return []\n"
+)
+
+
+class TestAllowlistGate:
+    """--check against a throwaway repo root: keys are path:function, so
+    edits above a site keep it allowlisted."""
+
+    def _repo(self, tmp_path: Path, monkeypatch, body: str) -> Path:
+        mod = tmp_path / "src" / "mcp" / "app" / "routers" / "fake.py"
+        mod.parent.mkdir(parents=True)
+        mod.write_text(body, encoding="utf-8")
+        monkeypatch.setattr(lint, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(lint, "SCAN_ROOT", tmp_path / "src" / "mcp")
+        monkeypatch.setattr(lint, "ALLOWLIST_PATH", tmp_path / "allow.txt")
+        return mod
+
+    def test_inserting_lines_above_site_still_passes(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = self._repo(tmp_path, monkeypatch, _HANDLER.format(name="list_briefs"))
+        assert lint.main(["--update"]) == 0
+        assert lint.main(["--check"]) == 0
+        mod.write_text(
+            "import os\n\n\nX = 1\n" + _HANDLER.format(name="list_briefs"), encoding="utf-8"
+        )
+        assert lint.main(["--check"]) == 0
+
+    def test_new_unlisted_violation_fails(self, tmp_path: Path, monkeypatch) -> None:
+        mod = self._repo(tmp_path, monkeypatch, _HANDLER.format(name="list_briefs"))
+        assert lint.main(["--update"]) == 0
+        mod.write_text(
+            _HANDLER.format(name="list_briefs") + "\n" + _HANDLER.format(name="list_other"),
+            encoding="utf-8",
+        )
+        assert lint.main(["--check"]) == 1
+
+    def test_entry_matching_nothing_is_stale(self, tmp_path: Path, monkeypatch) -> None:
+        mod = self._repo(tmp_path, monkeypatch, _HANDLER.format(name="list_briefs"))
+        assert lint.main(["--update"]) == 0
+        mod.write_text("async def helper():\n    return 1\n", encoding="utf-8")
+        assert lint.main(["--check"]) == 1

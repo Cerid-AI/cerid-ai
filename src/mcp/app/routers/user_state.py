@@ -25,6 +25,7 @@ from app.sync.user_state import (
     write_conversation,
     write_preferences_with_retry,
 )
+from app.sync.write_result import await_sync_write_or_503
 from core.forget.registry import Subject, get_registry
 
 
@@ -223,20 +224,23 @@ async def save_preferences(body: dict[str, Any]):
 
     Runs the write through :func:`write_preferences_with_retry` so macOS
     Dropbox lock collisions (EDEADLK) recover transparently. After the
-    retry budget exhausts, returns 503 with a user-readable message
-    rather than a generic 500.
+    retry budget exhausts, returns 503 with the same user-readable
+    message as before. Any other OSError from the sync folder is also
+    503: the errno is logged and the body carries a short reason.
     """
     sd = _sync_dir()
     if not sd:
         raise HTTPException(status_code=412, detail="Sync directory not configured")
-    ok = await write_preferences_with_retry(sd, body)
-    if not ok:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "UI preferences were not saved to cloud sync — another "
-                "process (likely Dropbox) held the file lock. Retry in a "
-                "moment or pause Dropbox briefly."
-            ),
-        )
+    await await_sync_write_or_503(
+        write_preferences_with_retry(sd, body),
+        edeadlk_detail=(
+            "UI preferences were not saved to cloud sync — another "
+            "process (likely Dropbox) held the file lock. Retry in a "
+            "moment or pause Dropbox briefly."
+        ),
+        os_error_detail=(
+            "UI preferences were not saved: the sync directory is not writable "
+            "by the server. Fix ownership or permissions of the sync folder."
+        ),
+    )
     return {"ok": True}

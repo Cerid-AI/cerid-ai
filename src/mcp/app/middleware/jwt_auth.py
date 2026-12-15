@@ -26,7 +26,7 @@ from config.features import (
 logger = logging.getLogger("ai-companion.jwt_auth")
 
 EXEMPT_PATHS = {
-    "/health", "/api/v1/health", "/",
+    "/health", "/healthz", "/metrics", "/jobs/expected", "/api/v1/health", "/",
     "/docs", "/openapi.json", "/redoc",
 }
 EXEMPT_PREFIXES = (

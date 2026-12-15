@@ -23,11 +23,18 @@ def _kb(*rels: float) -> dict:
 
 
 async def _smart(top_k: int, kb: dict, memories: list[dict], external: list[dict]) -> dict:
+    # A one-row external batch is scored. The stub keeps the web row at the
+    # high end of the blend so the cap assertions stay about top_k, not the model.
     with (
         patch("core.agents.query_agent.agent_query", new=AsyncMock(return_value=kb)),
         patch("app.agents.retrieval_orchestrator._recall_with_timeout", new=AsyncMock(return_value=memories)),
         patch("app.agents.retrieval_orchestrator._query_external_sources", new=AsyncMock(return_value=external)),
         patch("app.agents.retrieval_orchestrator.crag_wants_external", return_value=True),
+        patch("core.retrieval.reranker._score_pairs", lambda _q, docs: [1.0] * len(docs)),
+        patch("config.RERANK_MODE", "cross_encoder"),
+        patch("config.ENABLE_CASCADE_RERANK", False),
+        patch("core.agents.query_agent._maybe_rerank_via_quenchforge", new=AsyncMock(return_value=None)),
+        patch("core.agents.query_agent._maybe_rerank_via_sidecar", new=AsyncMock(return_value=None)),
     ):
         return await orchestrated_query(
             query="what did we decide", rag_mode="smart", top_k=top_k,
@@ -45,7 +52,8 @@ EXTERNAL = [{"content": "from the web", "relevance": 1.0, "source_url": "https:/
 
 @pytest.mark.asyncio
 async def test_the_pool_is_capped_at_top_k_best_first():
-    # The web row is discounted to 0.6, which beats every KB row but the first.
+    # Discounted to 0.6, then blended with a cross-encoder score of 1.0 (0.76).
+    # That still beats every KB row but the first.
     result = await _smart(3, _kb(0.9, 0.5, 0.4, 0.3, 0.2), MEMORIES, EXTERNAL)
 
     assert result["total_results"] == len(result["results"]) == 3

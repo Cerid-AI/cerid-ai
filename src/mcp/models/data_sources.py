@@ -5,6 +5,7 @@
 
 All models use ``ConfigDict(extra="allow")`` for forward compatibility.
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -40,7 +41,13 @@ class _DataSourceBase(BaseModel):
 class DataSourceListResponse(_DataSourceBase):
     """Response from ``GET /data-sources``."""
 
-    sources: list[dict[str, Any]] = Field(default_factory=list, description="Registered data sources")
+    sources: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Registered data sources. Each item keeps enabled and configured, "
+            "and adds availability: {status: available|unavailable, reason}."
+        ),
+    )
     total: int = Field(default=0, ge=0, description="Total source count")
 
 

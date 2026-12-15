@@ -8,6 +8,7 @@ client's release cadence.
 
 ### Added
 
+- `embedding_vector_space` on the health response: the server's verdict on whether the serving embedder reproduces each collection's stored vectors (`status`, `checked_at`, counts, and `mismatched` and `collections` reports by collection name).
 - `as_of` on `kb.query`, `kb.search` and `memory.recall` (sync and async): an ISO date or datetime returns the version of each memory and document in force then. Without it only current versions come back, and a result with earlier versions carries `history` (up to three `{value, valid_from, valid_to}`, newest first).
 - Forgetting with a confirmation step: `kb.forget_preview(subjects, mode=)` and `kb.forget_execute(confirm_token)` (sync and async).
   A preview names what would be removed (documents, passages) and returns a

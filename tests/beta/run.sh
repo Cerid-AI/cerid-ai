@@ -15,6 +15,7 @@
 #                                           # only (opt-in; not part of
 #                                           # --full — needs the app
 #                                           # installed, see desktop-smoke.sh)
+#   ./tests/beta/run.sh --help             # Variables, defaults, fail-closed
 #
 # Exit codes: 0 = all P0 pass, 1 = P0 failure, 2 = run error
 
@@ -22,6 +23,118 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# Printed before target.sh is sourced, so a half-override already in the
+# environment can still ask for help. The defaults come from a clean resolve
+# of lib/target.sh; this file does not keep a port or a container name.
+beta_print_help() {
+  local src="$SCRIPT_DIR/lib/target.sh"
+  cat <<'EOF'
+Usage: ./tests/beta/run.sh [--smoke|--functional|--skip-browser|--skip-performance|--auth|--eval|--full|--browser|--desktop [--reset]]
+
+The harness talks to one stack. lib/target.sh (and lib/target.py for the
+tiers that run inside docker) resolve the variables below. A value left
+unset, or set equal to the default for the selected BETA_TARGET, is not an
+override: run.sh exports the resolved values and the tier scripts source the
+resolver again.
+
+Inputs:
+  BETA_TARGET             live (default) or isolated
+  BETA_CONTAINER_PREFIX   names mcp, neo4j, chroma and redis
+                          (${PREFIX}-{service}${SUFFIX}). Default is the
+                          personal stack's service prefix, printed below.
+  BETA_WEB_PREFIX         web container is ${BETA_WEB_PREFIX}${SUFFIX}.
+                          Default is the personal stack's web name, printed
+                          below. It does not follow BETA_CONTAINER_PREFIX.
+  BETA_WEB_CONTAINER      when set, replaces the web name above
+  BETA_DOCKER_NETWORK     docker network the MCP container is on
+  BETA_MCP_URL            host API base URL
+  BETA_GUI_BASE           host GUI base URL. BETA_GUI_URL is an alias of it:
+                          if only BETA_GUI_URL is set, it is the base; if
+                          both are set, BETA_GUI_BASE wins and BETA_GUI_URL
+                          is exported equal to it
+  BETA_MCP_BASE           in-network MCP URL used by the docker tiers
+  CERID_PORT_MCP          host MCP port (builds the default BETA_MCP_URL)
+  CERID_PORT_GUI          host GUI port (builds the default BETA_GUI_BASE)
+  CERID_PORT_NEO4J        host Neo4j port
+  CERID_PORT_CHROMA       host Chroma port
+  CERID_PORT_REDIS        host Redis port
+
+Derived (not inputs): BETA_CONTAINER_SUFFIX, the four service container
+names, BETA_CHROMA_URL, BETA_NEO4J_URL, BETA_START_HINT, COMPOSE_PROJECT_NAME
+(isolated only), and BETA_ON_LIVE_STACK (1 only when no override is set).
+
+Defaults, from a clean resolve:
+
+EOF
+  _beta_help_dump() {
+    env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETA_TARGET="$1" \
+      bash --noprofile --norc -c '
+        set -eu
+        source "$1"
+        _p() { printf "  %-24s %s\n" "$1" "$2"; }
+        _p BETA_TARGET "$BETA_TARGET"
+        _p BETA_CONTAINER_PREFIX "$BETA_CONTAINER_PREFIX"
+        _p BETA_CONTAINER_SUFFIX "${BETA_CONTAINER_SUFFIX:-<empty>}"
+        _p BETA_WEB_PREFIX "$BETA_WEB_PREFIX"
+        _p BETA_WEB_CONTAINER "$BETA_WEB_CONTAINER"
+        _p BETA_MCP_CONTAINER "$BETA_MCP_CONTAINER"
+        _p BETA_NEO4J_CONTAINER "$BETA_NEO4J_CONTAINER"
+        _p BETA_CHROMA_CONTAINER "$BETA_CHROMA_CONTAINER"
+        _p BETA_REDIS_CONTAINER "$BETA_REDIS_CONTAINER"
+        _p BETA_DOCKER_NETWORK "$BETA_DOCKER_NETWORK"
+        _p BETA_MCP_PORT "$BETA_MCP_PORT"
+        _p BETA_GUI_PORT "$BETA_GUI_PORT"
+        _p BETA_NEO4J_PORT "$BETA_NEO4J_PORT"
+        _p BETA_CHROMA_PORT "$BETA_CHROMA_PORT"
+        _p BETA_REDIS_PORT "$BETA_REDIS_PORT"
+        _p BETA_MCP_URL "$BETA_MCP_URL"
+        _p BETA_GUI_BASE "$BETA_GUI_BASE"
+        _p BETA_GUI_URL "$BETA_GUI_URL"
+        _p BETA_CHROMA_URL "$BETA_CHROMA_URL"
+        _p BETA_NEO4J_URL "$BETA_NEO4J_URL"
+        _p BETA_MCP_BASE "$BETA_MCP_BASE"
+        _p BETA_START_HINT "$BETA_START_HINT"
+        _p BETA_ON_LIVE_STACK "$BETA_ON_LIVE_STACK"
+        if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+          _p COMPOSE_PROJECT_NAME "$COMPOSE_PROJECT_NAME"
+        else
+          _p COMPOSE_PROJECT_NAME "(unset)"
+        fi
+      ' _ "$src"
+  }
+  echo "live:"
+  _beta_help_dump live
+  echo "isolated:"
+  _beta_help_dump isolated
+  cat <<'EOF'
+
+Fail-closed: if any override is set and a resolved host URL is still a live
+origin (the personal stack's MCP or GUI port, on localhost or 127.0.0.1), or
+a resolved container name is still a live container, or BETA_DOCKER_NETWORK
+is still the live network, the harness stops and names each variable and the
+value that would reach the live stack. BETA_MCP_BASE's default host is an
+alias every overlay publishes on its own bridge. That alias is allowed when
+BETA_DOCKER_NETWORK is not the live network, and it is refused when an
+override leaves the network on the live one.
+
+BETA_ON_LIVE_STACK is 1 only for the pure live defaults. smoke.sh runs
+scripts/validate-env.sh only then, because that script probes the live stack
+by its own names.
+
+See tests/beta/README.md.
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --help|-h)
+      beta_print_help
+      exit 0
+      ;;
+  esac
+done
+
 source "${SCRIPT_DIR}/lib/report.sh"
 # Which stack: BETA_TARGET=live (default) or isolated. Every URL, network and
 # container name below comes from here; the tiers that run inside docker get
@@ -67,10 +180,6 @@ for arg in "$@"; do
     --browser) RUN_BROWSER=true ;;
     --desktop) RUN_DESKTOP=true ;;
     --reset) DESKTOP_ARGS+=("--reset") ;;
-    --help|-h)
-      echo "Usage: $0 [--smoke|--functional|--skip-browser|--skip-performance|--auth|--eval|--full|--browser|--desktop [--reset]]"
-      exit 0
-      ;;
   esac
 done
 
@@ -84,8 +193,8 @@ fi
 # ─────────────────────────────────────────────────
 # Docker-network resolution + MCP reachability (shared by container tiers)
 # ─────────────────────────────────────────────────
-# The MCP container runs on the target's docker network (live: the bare
-# `llm-network`; isolated: the sandbox's own bridge). Resolve that name from
+# The MCP container runs on BETA_DOCKER_NETWORK (live: the personal stack's
+# bridge; isolated: the sandbox's own bridge). Resolve that name from
 # the running container instead of guessing — a wrong network makes every
 # in-container test fail with ConnectError ("Name or service not known"),
 # which reads as a mass test failure when it is really ONE infra problem. So we
@@ -201,6 +310,29 @@ if $RUN_SMOKE; then
   [[ "$STOP_AFTER" == "smoke" ]] && { report_finalize; exit 0; }
 fi
 
+# The in-container pytest resolves the target again. Forward every input the
+# resolver reads so a sandbox override is the same config on both sides of
+# the docker boundary. A blank CERID_PORT_* is not an override; omit it.
+beta_docker_env() {
+  BETA_DOCKER_ENV=(
+    -e CERID_API_KEY
+    -e BETA_TARGET
+    -e BETA_MCP_BASE
+    -e BETA_MCP_URL
+    -e BETA_GUI_BASE
+    -e BETA_GUI_URL
+    -e BETA_CONTAINER_PREFIX
+    -e BETA_WEB_PREFIX
+    -e BETA_WEB_CONTAINER
+    -e BETA_DOCKER_NETWORK
+  )
+  if [ -n "${CERID_PORT_MCP:-}" ]; then BETA_DOCKER_ENV+=(-e CERID_PORT_MCP); fi
+  if [ -n "${CERID_PORT_GUI:-}" ]; then BETA_DOCKER_ENV+=(-e CERID_PORT_GUI); fi
+  if [ -n "${CERID_PORT_NEO4J:-}" ]; then BETA_DOCKER_ENV+=(-e CERID_PORT_NEO4J); fi
+  if [ -n "${CERID_PORT_CHROMA:-}" ]; then BETA_DOCKER_ENV+=(-e CERID_PORT_CHROMA); fi
+  if [ -n "${CERID_PORT_REDIS:-}" ]; then BETA_DOCKER_ENV+=(-e CERID_PORT_REDIS); fi
+}
+
 # ─────────────────────────────────────────────────
 # TIER 2: FUNCTIONAL API TESTS
 # ─────────────────────────────────────────────────
@@ -217,8 +349,9 @@ if $RUN_FUNCTIONAL && DOCKER_NETWORK=$(mcp_network_or_skip 2>/tmp/cerid-beta-net
     FUNC_AUTH_FLAG="functional_auth.py"
   fi
 
+  beta_docker_env
   docker run --rm --network "$DOCKER_NETWORK" \
-    -e CERID_API_KEY -e BETA_TARGET -e BETA_MCP_BASE \
+    "${BETA_DOCKER_ENV[@]}" \
     -v "${SCRIPT_DIR}:/tests" -w /tests \
     python:3.11-slim bash -c "
       pip install -q httpx pytest 2>/dev/null
@@ -291,8 +424,9 @@ if $RUN_INTEGRATION && DOCKER_NETWORK=$(mcp_network_or_skip 2>/tmp/cerid-beta-ne
   echo "╚══════════════════════════════════════╝"
   echo ""
 
+  beta_docker_env
   docker run --rm --network "$DOCKER_NETWORK" \
-    -e CERID_API_KEY -e BETA_TARGET -e BETA_MCP_BASE \
+    "${BETA_DOCKER_ENV[@]}" \
     -v "${SCRIPT_DIR}:/tests" -w /tests \
     python:3.11-slim bash -c "
       pip install -q httpx pytest 2>/dev/null
@@ -492,8 +626,9 @@ if ${RUN_EVAL:-false} && DOCKER_NETWORK=$(mcp_network_or_skip 2>/tmp/cerid-beta-
   # V-05 passes 4/4 isolated, ~20% flaky only mid-tier under concurrent
   # seeding churn). Systematic failures still fail: a rerun under the
   # same defect fails again.
+  beta_docker_env
   docker run --rm --network "$DOCKER_NETWORK" \
-    -e CERID_API_KEY -e BETA_TARGET -e BETA_MCP_BASE \
+    "${BETA_DOCKER_ENV[@]}" \
     -v "${SCRIPT_DIR}:/tests" -w /tests \
     python:3.11-slim bash -c "
       pip install -q httpx pytest 'pytest-asyncio>=0.23' pytest-rerunfailures 2>/dev/null

@@ -116,7 +116,7 @@ A purge is irreversible. Sentry / structlog history is unaffected (different sta
 
 ## Sentry
 
-Errors and HTTP-shape traces. Configured in `src/mcp/main.py` via the `SENTRY_DSN_MCP` env var. Org `cerid-ai`, project `cerid-ai-mcp`. See the project's CLAUDE.md for DSN secret names.
+Errors and HTTP-shape traces. Configured in `src/mcp/main.py` via the `SENTRY_DSN_MCP` env var. Org `cerid-ai`, project `cerid-ai-mcp`.
 
 ## Cross-layer joins
 

@@ -78,6 +78,13 @@ services:
     volumes:
       - ci-redis-data:/data
 
+  redis-exporter:
+    container_name: ai-companion-redis-exporter-ci
+    networks:
+      llm-network:
+        aliases:
+          - ai-companion-redis-exporter
+
   mcp-server:
     container_name: ai-companion-mcp-ci
     networks:

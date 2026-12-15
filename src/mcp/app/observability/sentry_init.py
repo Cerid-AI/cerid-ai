@@ -40,6 +40,9 @@ _IGNORED_LOGGERS = (
 _EXTRA_DENYLIST = [
     "openrouter_api_key", "anthropic_api_key", "xai_api_key", "openai_api_key",
     "X-API-Key",
+    # Per-consumer /sdk/v1 credential. The value must not reach Sentry.
+    "X-Client-Key",
+    "x-client-key",
     # Session / cookie data — defensive for the planned multi-user mode.
     "cookies", "set-cookie", "x-session-id",
 ]
@@ -61,6 +64,7 @@ _HEALTH_TRANSACTIONS = frozenset({
     "app.routers.health.health_check",
     "app.routers.health.health_check_endpoint",
     "app.routers.health.health_status_endpoint",
+    "app.routers.health.healthz_endpoint",
     "app.routers.health.liveness_probe",
     "app.routers.health.readiness_probe",
     # SDK-side health probe (3,100 spans/24h pre-filter per 2026-05-20 audit).
@@ -73,6 +77,8 @@ _HEALTH_TRANSACTIONS = frozenset({
     # URL-styled equivalents for upstream proxies / older SDK versions.
     "/health/status",
     "/health/live",
+    "/healthz",
+    "/metrics",
     "/health",
     "/sdk/v1/health",
     "/observability/health-score",

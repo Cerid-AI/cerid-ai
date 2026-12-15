@@ -42,6 +42,11 @@ TAXONOMY = {
         "icon": "file",
         "sub_categories": ["general"],
     },
+    "media": {
+        "description": "Links to commercial media. The book text is not stored here.",
+        "icon": "book",
+        "sub_categories": ["general"],
+    },
     "conversations": {
         "description": "Extracted memories from chat sessions",
         "icon": "message-circle",
@@ -132,8 +137,19 @@ def collection_name(domain: str, *, namespace: str | None = None) -> str:
 SUPPORTED_EXTENSIONS = {
     # Documents
     ".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".tsv",
-    # E-books & rich text
-    ".epub", ".rtf",
+    # Legacy Microsoft and the macro/slideshow packages of the same formats
+    ".doc", ".dot", ".xls", ".xlt", ".ppt", ".pps", ".pot",
+    ".docm", ".xlsm", ".pptm", ".ppsx",
+    ".wps", ".pub", ".mpp", ".vsd", ".wpd", ".xfdl",
+    # Legacy Apple and other text containers seen beside those
+    ".pages", ".cwk", ".webarchive", ".graffle", ".ichat",
+    ".ai", ".eps", ".mht", ".mhtml", ".abw",
+    # Wrappers around those documents. StuffIt X is recognized and not expanded.
+    ".zip", ".tar", ".gz", ".gzip", ".tgz", ".bz2", ".tbz", ".tbz2",
+    ".hqx", ".bin", ".sit", ".sea", ".sitx", ".rsrc",
+    # Rich text. EPUB stays in the parser registry and off this list:
+    # a mass pass must not extract book text. Commercial packages are links.
+    ".rtf",
     # Email
     ".eml", ".mbox", ".msg",
     # Text / markup
@@ -194,6 +210,11 @@ TAG_VOCABULARY: dict[str, list[str]] = {
     "general": [
         "reference", "tutorial", "how-to", "research", "notes",
         "bookmark", "template", "cheatsheet", "summary", "faq",
+    ],
+    # Links only. The book text is not stored in this domain.
+    "media": [
+        "link", "catalog", "book", "film", "album", "podcast",
+        "article", "edition", "creator", "title", "series", "reference",
     ],
     "conversations": [
         "fact", "decision", "preference", "action-item", "insight",
@@ -276,6 +297,11 @@ OPERATIONAL_ONTOLOGY: dict[str, dict[str, Any]] = {
             "conversation", "turn", "summary", "question", "answer",
             "correction", "context", "handoff", "follow-up", "note",
         ],
+    },
+    "key_pii": {
+        "description": "Key PII the executor recorded",
+        "sub_categories": ["general"],
+        "tags": ["key-pii"],
     },
     "trading": {
         "description": "Paper-lab research notes",

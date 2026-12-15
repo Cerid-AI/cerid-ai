@@ -160,7 +160,11 @@ describe("KnowledgeConsole — data-source indicator (P0-C.4)", () => {
           status: 200,
           json: () => Promise.resolve({
             sources: [
-              { name: "wikipedia", description: "", enabled: true, configured: true, requires_api_key: false, api_key_env_var: "", domains: [] },
+              {
+                name: "wikipedia", description: "", enabled: true, configured: true,
+                requires_api_key: false, api_key_env_var: "", domains: [],
+                availability: { status: "available", reason: null },
+              },
             ],
             total: 1,
           }),
@@ -181,6 +185,46 @@ describe("KnowledgeConsole — data-source indicator (P0-C.4)", () => {
     // The source row carries no switch; toggles live in Settings → Extensions.
     const row = screen.getByText("wikipedia").closest("div")!.parentElement!
     expect(row.querySelector("[role='switch']")).toBeNull()
+  })
+
+  it("does not count an enabled but unavailable source as active", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation((url: string) => {
+      if (String(url).includes("/data-sources")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({
+            sources: [
+              {
+                name: "wikipedia", description: "", enabled: true, configured: true,
+                requires_api_key: false, api_key_env_var: "", domains: [],
+                availability: { status: "available", reason: null },
+              },
+              {
+                name: "web_search", description: "", enabled: true, configured: false,
+                requires_api_key: false, api_key_env_var: "", domains: [],
+                availability: { status: "unavailable", reason: "not configured" },
+              },
+            ],
+            total: 2,
+          }),
+          text: () => Promise.resolve("{}"),
+        })
+      }
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => Promise.resolve({ total_files: 0, files: [] }),
+        text: () => Promise.resolve("{}"),
+      })
+    }))
+    render(<KnowledgeConsole {...baseProps({ hasQueried: true })} />, { wrapper })
+    fireEvent.click(await screen.findByText("External"))
+    expect(await screen.findByText(/APIs \(1\/2 active\)/)).toBeInTheDocument()
+    expect(screen.getByText("web_search")).toBeInTheDocument()
+    const dot = screen.getByText("web_search").parentElement?.querySelector("span.rounded-full")
+    expect(dot?.className).not.toContain("bg-green-500")
+    const wikiDot = screen.getByText("wikipedia").parentElement?.querySelector("span.rounded-full")
+    expect(wikiDot?.className).toContain("bg-green-500")
   })
 
   it("Manage link routes to Settings → Extensions (unified Knowledge Providers)", async () => {

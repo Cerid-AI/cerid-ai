@@ -420,3 +420,53 @@ def reconcile_fact_subjects(
         with session_factory() as session:
             return _run_fact_reconcile(session, survivor_id, ids, chunk)
     return _run_fact_reconcile(driver_or_session, survivor_id, ids, chunk)
+
+
+# One statement: delete the entities, and delete a :Fact only when every
+# HAS_FACT owner is in this batch. A fact another entity still owns keeps
+# that edge. Entities are collected first and doomed facts are collected
+# DISTINCT across the whole batch, so a fact with several owners in the batch
+# is deleted once. WHERE filters the OPTIONAL MATCH, so an entity with no
+# exclusive fact is still deleted. DETACH DELETE of the entity alone would
+# drop HAS_FACT and leave the :Fact node. collect() over zero rows still
+# yields one row, so n is 0 when nothing matched.
+_DELETE_ENTITIES_CASCADING_EXCLUSIVE_FACTS = """
+UNWIND $ids AS cid
+MATCH (e:Entity {canonical_id: cid})
+WITH collect(e) AS es
+UNWIND es AS e
+OPTIONAL MATCH (e)-[:HAS_FACT]->(f:Fact)
+WHERE NOT EXISTS {
+  MATCH (other:Entity)-[:HAS_FACT]->(f)
+  WHERE NOT other.canonical_id IN $ids
+}
+WITH es, collect(DISTINCT f) AS doomed
+FOREACH (x IN doomed | DETACH DELETE x)
+FOREACH (x IN es | DETACH DELETE x)
+RETURN size(es) AS n
+"""
+
+
+def delete_entities_cascading_facts(session: Any, ids: list[str]) -> int:
+    """DETACH DELETE entities and the facts that would lose their last HAS_FACT.
+
+    One ``session.run``. Returns how many entity nodes the statement matched.
+    A driver result that does not carry ``n`` counts as zero deleted rather
+    than raising — callers that already know the id list keep their own tally.
+    """
+    if not ids:
+        return 0
+    result = session.run(_DELETE_ENTITIES_CASCADING_EXCLUSIVE_FACTS, ids=list(ids))
+    row = result.single() if hasattr(result, "single") else None
+    if row is None:
+        return 0
+    try:
+        return int(row["n"])
+    except (KeyError, TypeError, ValueError):
+        getter = getattr(row, "get", None)
+        if not callable(getter):
+            return 0
+        try:
+            return int(getter("n", 0))
+        except (TypeError, ValueError):
+            return 0

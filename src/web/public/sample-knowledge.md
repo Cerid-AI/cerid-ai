@@ -4,7 +4,7 @@ Cerid AI is a privacy-first personal AI knowledge companion. It connects your do
 
 ## How It Works
 
-When you drop a document into Cerid, it goes through a multi-stage pipeline:
+When you add a document to Cerid, it goes through a multi-stage pipeline:
 
 1. **Parsing** — PDFs, Word docs, Markdown, and plain text are extracted into clean text
 2. **Chunking** — Long documents are split into semantically meaningful pieces
@@ -35,8 +35,7 @@ This means Cerid's answers are based on **your data**, not just the model's trai
 
 Cerid runs as a set of microservices:
 
-- **MCP Server** (port 8888) — The core API that powers ingestion, retrieval, and agent orchestration
-- **Bifrost** (port 8080) — LLM gateway that handles model routing and intent classification
+- **MCP Server** (port 8888) — The core API that powers ingestion, retrieval, agent orchestration, and smart model routing (intent classification across OpenRouter and local Ollama models)
 - **ChromaDB** (port 8001) — Vector database for semantic search
 - **Neo4j** (port 7474) — Graph database for document relationships
 - **Redis** (port 6379) — Cache layer for query results and audit logging
@@ -45,7 +44,7 @@ Cerid runs as a set of microservices:
 
 After setup, try these:
 
-1. Drop a PDF into your archive folder and watch it get ingested automatically
+1. Upload a PDF in the app (or turn on folder watching in Settings if you want files dropped into your archive folder to be picked up)
 2. Ask "What documents do I have?" to see your knowledge base
 3. Ask a specific question about a document you ingested
 4. Check the verification panel to see how claims are grounded in sources

@@ -175,6 +175,7 @@ class TestRunExceptionPropagation:
             patch.object(
                 job, "_run_pipeline", new=AsyncMock(side_effect=ValueError("bad state"))
             ),
+            patch.object(job, "_record_failure", new=AsyncMock()) as record_failure,
             patch("app.processor.jobs.wiki_refresh.log_swallowed_error") as mock_log,
         ):
             with pytest.raises(ValueError):
@@ -183,6 +184,8 @@ class TestRunExceptionPropagation:
         mock_log.assert_called_once()
         call_kwargs = mock_log.call_args
         assert "processor.wiki_refresh" in call_kwargs[0]
+        # The failure is counted so the resolver can stop retrying forever.
+        record_failure.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

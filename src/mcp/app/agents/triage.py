@@ -198,8 +198,17 @@ def extract_metadata_node(state: TriageStateDict) -> TriageStateDict:
     merged["file_type"] = state.get("file_type", "")
     if state.get("page_count") is not None:
         merged["page_count"] = state["page_count"]
-    if state.get("tags"):
-        merged["tags"] = state["tags"]
+    # Caller tags used to be copied onto the raw chroma key "tags". Retrieval
+    # reads tags_json (AF-064). Fold them into that key. Values already stored
+    # in Chroma under "tags" are left alone (no migration).
+    raw_tags = state.get("tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        if raw_tags.strip().startswith("["):
+            merged["tags_json"] = raw_tags.strip()
+        else:
+            merged["tags_json"] = json.dumps(
+                [t.strip().lower() for t in raw_tags.split(",") if t.strip()]
+            )
     if state.get("categorize_mode"):
         merged["categorize_mode"] = state["categorize_mode"]
     if state.get("needs_ai_categorization"):

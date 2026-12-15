@@ -11,6 +11,10 @@ import {
   type KnowledgeStats,
   type KnowledgeStatsHistorySnapshot,
 } from "@/lib/api/knowledge-stats"
+import {
+  KNOWLEDGE_STATS_HISTORY_QUERY_KEY,
+  KNOWLEDGE_STATS_QUERY_KEY,
+} from "@/lib/invalidate-knowledge-counts"
 
 /**
  * F9 — Knowledge Stats hero card. The trophy case in numeric form.
@@ -80,8 +84,11 @@ function MetricCard({
         {label}
       </span>
       {typeof delta24h === "number" && delta24h > 0 && (
-        <span className="text-label-xs text-brand">
-          ↑ {delta24h.toLocaleString()} today
+        <span
+          className="text-label-xs text-brand"
+          title="Artifact nodes with ingested_at in the last 24 hours. Not the ingest log."
+        >
+          ↑ {delta24h.toLocaleString()} in 24h
         </span>
       )}
       <Sparkline values={sparkValues} className="mt-0.5 opacity-90" />
@@ -115,14 +122,14 @@ export function KnowledgeStatsHero({
   const [window, setWindow] = useState<7 | 30>(defaultWindow)
 
   const { data: stats, isError: statsError } = useQuery<KnowledgeStats>({
-    queryKey: ["knowledge-stats"],
+    queryKey: KNOWLEDGE_STATS_QUERY_KEY,
     queryFn: fetchKnowledgeStats,
     refetchInterval: 30_000,
     staleTime: 25_000,
   })
 
   const { data: history } = useQuery<KnowledgeStatsHistorySnapshot[]>({
-    queryKey: ["knowledge-stats-history", window],
+    queryKey: [...KNOWLEDGE_STATS_HISTORY_QUERY_KEY, window],
     queryFn: async () => (await fetchKnowledgeStatsHistory(window)).snapshots,
     refetchInterval: 60_000,
     staleTime: 55_000,
@@ -225,15 +232,14 @@ export function KnowledgeStatsHero({
       {/* Metric row — 5 cards, evenly spaced */}
       <div className="grid grid-cols-5 gap-2">
         <MetricCard
-          label="Artifacts"
+          label="All artifact nodes"
           value={stats.nodes.artifacts}
           delta24h={stats.growth.artifacts_24h}
           sparkValues={series((s) => s.nodes.artifacts, stats.nodes.artifacts)}
           onClick={onArtifactsClick}
-          // UX-28: this is the whole-corpus count; the Library header counts
-          // its own (possibly filtered) view — name the scope so the pair
-          // can't read as a contradiction.
-          title="All artifacts in your knowledge base — Library filters don't change this count"
+          // Every :Artifact node, including machine-named files. The Library
+          // line counts a filtered human-named subset.
+          title="Every Artifact node in the knowledge base, including machine-named files. Library filters do not change this count."
         />
         <MetricCard
           label="Chunks"
@@ -261,23 +267,27 @@ export function KnowledgeStatsHero({
           )}
         />
         <MetricCard
-          label="Diversity"
+          label="Source kinds"
           value={stats.diversity.source_kinds}
           sparkValues={series(
             (s) => s.diversity.source_kinds,
             stats.diversity.source_kinds,
           )}
           onClick={onDiversityClick}
-          ariaLabel={`${stats.diversity.source_kinds} of ${TOTAL_SOURCE_KINDS} source kinds connected`}
+          ariaLabel={`${stats.diversity.source_kinds} of ${TOTAL_SOURCE_KINDS} catalog source kinds connected`}
+          title="Distinct source kinds on connected sources. Not an artifact count and not a domain count."
         />
       </div>
 
       {/* Diversity segmented bar — 22 segments, gold→teal */}
       <div className="mt-3">
-        <div className="mb-1 flex items-center justify-between text-label-xs text-muted-foreground">
-          <span>Source kinds</span>
+        <div
+          className="mb-1 flex items-center justify-between text-label-xs text-muted-foreground"
+          title="Distinct Source.kind values among connected sources, out of 22 catalog kinds."
+        >
+          <span>Connected source kinds</span>
           <span>
-            {stats.diversity.source_kinds} / {TOTAL_SOURCE_KINDS} ({diversityPct}%)
+            {stats.diversity.source_kinds} of {TOTAL_SOURCE_KINDS} catalog kinds ({diversityPct}%)
           </span>
         </div>
         <div className="flex h-1.5 gap-0.5">

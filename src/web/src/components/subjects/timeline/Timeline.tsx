@@ -4,7 +4,7 @@
 // Subjects → Timeline — Stratigraph orchestrator (v2, Tephra Cycle-2).
 //
 // 4-state matrix: Skeleton loading / destructive Alert error /
-// EmptyState empty / populated StratigraphCanvas.
+// not-computed empty / populated StratigraphCanvas.
 // Chrome parity with Constellation map mode: lens radiogroup, type
 // filter chips, config popover, pinned shelf (generalized lane|event),
 // community card, entity pin card.
@@ -33,7 +33,6 @@ import {
   ArrowRight,
   CircleDashed,
   Clock,
-  Layers,
   Settings2,
   Shield,
   ShieldAlert,
@@ -44,8 +43,9 @@ import {
 } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
-import { EmptyState } from "@/components/ui/empty-state"
 import { InfoTip } from "@/components/ui/info-tip"
+import { SubjectsNotComputed, SUBJECT_COMPUTE_JOBS, SUBJECT_PANES } from "@/components/subjects/subjects-not-computed"
+import { useArtifactCount } from "@/components/subjects/use-artifact-count"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { resolveMapTokens, type MapTokens } from "@/components/subjects/constellation/map/community-layer"
@@ -736,6 +736,7 @@ interface TimelineProps {
 
 export function Timeline({ onEntityPick, focalEntity }: TimelineProps) {
   const { goTo } = useNavigation()
+  const artifactCount = useArtifactCount()
 
   // Config — loaded from localStorage
   const [config, setConfig] = useState<TimelineConfig>(loadTimelineConfig)
@@ -1099,10 +1100,10 @@ export function Timeline({ onEntityPick, focalEntity }: TimelineProps) {
   if (!data || data.bucket_dates.length === 0 || data.totals.mentions === 0) {
     return (
       <div className="flex h-full w-full items-center justify-center p-12" data-testid="timeline-empty">
-        <EmptyState
-          icon={Layers}
-          title="No knowledge activity yet"
-          description="The stratigraph builds after your first ingestion. Ingest a document and activity will appear here."
+        <SubjectsNotComputed
+          artifactCount={artifactCount}
+          jobId={SUBJECT_COMPUTE_JOBS.timeline}
+          pane={SUBJECT_PANES.timeline}
         />
       </div>
     )

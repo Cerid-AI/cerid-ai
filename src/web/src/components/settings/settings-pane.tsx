@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { fetchSettings, updateSettings, fetchProviderCredits } from "@/lib/api"
+import { publishContextCompression } from "@/lib/context-compression"
 import type { ServerSettings, SettingsUpdate, ProviderCredits } from "@/lib/types"
 import type { FeatureTier } from "@/lib/api/billing"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -174,6 +175,9 @@ export default function SettingsPane() {
     try {
       const data = await fetchSettings()
       setSettings(data)
+      if (typeof data.enable_context_compression === "boolean") {
+        publishContextCompression(data.enable_context_compression)
+      }
       setLoadState("ready")
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to fetch settings")
@@ -192,6 +196,9 @@ export default function SettingsPane() {
     setPatchError("")
     try {
       await updateSettings(update)
+      if (typeof update.enable_context_compression === "boolean") {
+        publishContextCompression(update.enable_context_compression)
+      }
       return { ok: true }
     } catch (e) {
       await load()

@@ -10,7 +10,9 @@ The exemptions come in two grades. ``EXEMPT_PATHS``/``EXEMPT_PREFIXES`` are
 unconditional: minimal probes plus the login surface, which carry no operator
 data and must answer before anyone holds a credential. Everything in the
 ``_LOOPBACK_ONLY_*`` sets is exempt only while the server is bound to loopback,
-where "reachable" already means "local process."
+where "reachable" already means "local process." That includes the API docs
+surfaces (/docs, /openapi.json, /redoc): they expose the full route inventory
+and request schemas, so off loopback they require the key like any other path.
 
 A missing key is not an exemption. Binding off loopback with ``CERID_API_KEY``
 empty is refused at import time — see ``assert_auth_boundary_configured`` —
@@ -35,14 +37,19 @@ logger = logging.getLogger("ai-companion.auth")
 
 # Unconditionally exempt. /health/ping and /health/live are the two probes the
 # Docker HEALTHCHECK and load balancers hit; both return a fixed minimal
-# payload and neither has a way to present a header.
+# payload and neither has a way to present a header. The API docs surfaces
+# (/docs, /openapi.json, /redoc) are NOT here — see the loopback-only set below.
 EXEMPT_PATHS = {
     "/health/ping",
     "/health/live",
+    # Estate probe. Fixed phrases only (ok / degraded / down, "unreachable"),
+    # no registry path, no inference URL, no credential to present.
+    "/healthz",
+    # Estate scrape. The plane has no key to present, and the body has no secret.
+    "/metrics",
+    # Live schedule for the plane. Job id, trigger, next run. No credential.
+    "/jobs/expected",
     "/",
-    "/docs",
-    "/openapi.json",
-    "/redoc",
     "/.well-known/agent.json",
 }
 # /auth/login and /auth/refresh must answer before the caller holds anything —
@@ -60,11 +67,15 @@ EXEMPT_PREFIXES = ("/auth/",)
 #                   path, the KB domain names, swallowed-error counters,
 #                   whether field encryption is on, and the internal
 #                   inference URL. The two real probes are exempt above.
+#   /docs, /openapi.json, /redoc  — the interactive API docs and the full
+#                   OpenAPI schema: every route, parameter and model, i.e. a
+#                   map of the attack surface. Open for local development on
+#                   loopback; keyed on the LAN.
 #   /auth/register  — creates an account and returns a session, and creates a
 #                   tenant with role "admin" when tenant_name is supplied. It
 #                   is account creation, not login. Loopback keeps first-run
 #                   bootstrap on the operator's own machine working.
-_LOOPBACK_ONLY_EXEMPT_PATHS = frozenset({"/health"})
+_LOOPBACK_ONLY_EXEMPT_PATHS = frozenset({"/health", "/docs", "/openapi.json", "/redoc"})
 _LOOPBACK_ONLY_EXEMPT_PREFIXES = ("/health/", "/mcp/", "/a2a/", "/auth/register")
 
 
@@ -169,7 +180,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             logger.warning("API key auth is disabled — all requests will pass through unauthenticated")
             APIKeyMiddleware._warned_no_key = True
         if not self._loopback_bind:
-            logger.info("Non-loopback bind — MCP/A2A/health/register surfaces require X-API-Key")
+            logger.info("Non-loopback bind — MCP/A2A/health/register/docs (/docs, /openapi.json, /redoc) surfaces require X-API-Key")
 
     def _is_exempt(self, path: str) -> bool:
         if path in EXEMPT_PATHS:
@@ -195,6 +206,13 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         path = request.url.path
+
+        # An outer middleware that already authenticated this request by a
+        # credential of its own (the scoped read-only consumer key) says so in
+        # the ASGI scope, which a client cannot set. It never widens what the
+        # shared key allows: that outer middleware has already limited the route.
+        if request.scope.get("cerid.preauthenticated") is True:
+            return await call_next(request)
 
         if self._is_exempt(path):
             return await call_next(request)

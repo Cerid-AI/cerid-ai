@@ -14,6 +14,14 @@
 # when enabling the profile:  openssl rand -hex 32
 use_default_settings: true
 
+# /metrics stays off while this is empty. The image at this pin has no
+# environment name for general.open_metrics. open-metrics-entrypoint.sh
+# copies this file off the bind mount and fills the copy from
+# SEARXNG_OPEN_METRICS. Unset leaves the copy empty, so /metrics stays off.
+# Do not put a credential in this file.
+general:
+  open_metrics: ""
+
 server:
   limiter: false
 

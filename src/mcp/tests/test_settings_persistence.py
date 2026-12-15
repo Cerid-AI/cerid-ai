@@ -5,13 +5,24 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+_SYNC_NOT_WRITABLE = (
+    "Settings were not saved: the sync directory is not writable "
+    "by the server. Fix ownership or permissions of the sync folder."
+)
+_SYNC_LOCK = (
+    "Settings were not saved to cloud sync — another process "
+    "(likely Dropbox) held the file lock. Try again or pause "
+    "Dropbox briefly."
+)
 
 
 def _make_app():
@@ -68,3 +79,38 @@ class TestSettingsPersistence:
 
         assert resp.status_code == 200
         assert resp.json()["status"] == "success"
+
+    def test_patch_503_when_sync_dir_not_writable(self, client: TestClient):
+        """A PermissionError from the sync write is a 503, not an unhandled 500."""
+        with patch(
+            "app.sync.user_state.write_settings_with_retry",
+            new=AsyncMock(side_effect=PermissionError(errno.EACCES, "Permission denied")),
+        ):
+            resp = client.patch("/settings", json={"enable_feedback_loop": True})
+
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        assert detail == _SYNC_NOT_WRITABLE
+        assert "Traceback" not in resp.text
+        assert "Permission denied" not in detail
+
+    def test_patch_503_keeps_dropbox_lock_message(self, client: TestClient):
+        """EDEADLK exhaustion still reports the Dropbox lock, not the permissions message."""
+        with patch(
+            "app.sync.user_state.write_settings_with_retry",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = client.patch("/settings", json={"enable_feedback_loop": True})
+
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == _SYNC_LOCK
+
+    def test_patch_503_raised_edeadlk_keeps_dropbox_lock_message(self, client: TestClient):
+        with patch(
+            "app.sync.user_state.write_settings_with_retry",
+            new=AsyncMock(side_effect=OSError(errno.EDEADLK, "Resource deadlock avoided")),
+        ):
+            resp = client.patch("/settings", json={"enable_feedback_loop": True})
+
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == _SYNC_LOCK

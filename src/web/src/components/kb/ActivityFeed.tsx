@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 import { useCallback, useEffect, useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { fetchIngestActivity } from "@/lib/ingest-activity"
+import { fetchKnowledgeStats } from "@/lib/api/knowledge-stats"
+import { KNOWLEDGE_STATS_QUERY_KEY } from "@/lib/invalidate-knowledge-counts"
 import type { IngestHistoryEntry } from "@/lib/types"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/badge"
@@ -25,7 +28,16 @@ import {
 } from "lucide-react"
 
 // /ingest_log has no cursor; the feed shows the newest entries only.
+// The Redis list is trimmed and expires, so an empty page is not "nothing
+// was ever ingested". The 24h artifact-node count lives on knowledge-stats.
 const FEED_LIMIT = 100
+
+function ingestLogEmptyCopy(ingested24h: number): string {
+  const windowCopy = `No ingest or duplicate events in the newest ${FEED_LIMIT} ingest-log rows.`
+  if (ingested24h <= 0) return windowCopy
+  const noun = ingested24h === 1 ? "artifact node was" : "artifact nodes were"
+  return `${windowCopy} ${ingested24h.toLocaleString()} ${noun} ingested in the last 24 hours.`
+}
 
 // ---------------------------------------------------------------------------
 // Source type config
@@ -88,6 +100,13 @@ export function ActivityFeed({ className, maxHeight = "400px" }: ActivityFeedPro
   const [items, setItems] = useState<IngestHistoryEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
+  const { data: stats } = useQuery({
+    queryKey: KNOWLEDGE_STATS_QUERY_KEY,
+    queryFn: fetchKnowledgeStats,
+    staleTime: 25_000,
+    refetchInterval: 30_000,
+  })
+  const ingested24h = stats?.growth.artifacts_24h ?? 0
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -95,9 +114,9 @@ export function ActivityFeed({ className, maxHeight = "400px" }: ActivityFeedPro
       setItems(await fetchIngestActivity(FEED_LIMIT))
       setLoadFailed(false)
     } catch {
-      // Record the failure instead of swallowing it: with a silent catch a
-      // persistently failing backend rendered "No ingestion activity yet."
-      // forever on the 30s poll (FE-06). Existing items stay on screen.
+      // Record the failure instead of swallowing it. A silent catch made a
+      // persistently failing backend look like an empty log on the 30s poll
+      // (FE-06). Existing items stay on screen.
       setLoadFailed(true)
     } finally {
       setLoading(false)
@@ -138,7 +157,7 @@ export function ActivityFeed({ className, maxHeight = "400px" }: ActivityFeedPro
   if (items.length === 0) {
     return (
       <div className={cn("py-6 text-center text-sm text-muted-foreground", className)}>
-        No ingestion activity yet.
+        {ingestLogEmptyCopy(ingested24h)}
       </div>
     )
   }
@@ -147,7 +166,7 @@ export function ActivityFeed({ className, maxHeight = "400px" }: ActivityFeedPro
     <div className={className}>
       <div className="flex items-center justify-between mb-2">
         <span className="text-xs font-medium text-muted-foreground">
-          Recent Activity
+          Ingest log (newest {FEED_LIMIT})
         </span>
         <Button variant="ghost" size="icon" className="h-6 w-6" onClick={load} disabled={loading}>
           <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />

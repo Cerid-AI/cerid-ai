@@ -84,9 +84,14 @@ def preview_for_token(
     return {**preview, "mode": mode, "confirm_token": token, "expires_in": TTL_SECONDS if token else 0}
 
 
-def execute(redis: Any, token: str, caller: str, *, requested_by: str, user_id: str = "") -> dict[str, Any]:
+def execute(
+    redis: Any, token: str, caller: str, *, requested_by: str, user_id: str = "",
+    may_execute: Callable[[list[Subject], str], None] | None = None,
+) -> dict[str, Any]:
     """Run the forget a token was issued for. Raises ConfirmTokenError, and
-    the engine's ForgetUnavailable when no sync dir is configured."""
+    the engine's ForgetUnavailable when no sync dir is configured.
+    ``may_execute`` sees the subjects and mode just before anything changes
+    and raises to refuse; the token then goes back."""
     from app.services.forget import engine
 
     confirmed = consume(redis, token, caller)
@@ -94,6 +99,12 @@ def execute(redis: Any, token: str, caller: str, *, requested_by: str, user_id: 
         # Nothing has changed yet, so the token goes back and a retry can use it.
         _put_back(redis, token, confirmed, caller)
         raise engine.ForgetUnavailable("sync dir not configured")
+    if may_execute is not None:
+        try:
+            may_execute(confirmed.subjects, confirmed.mode)
+        except Exception:
+            _put_back(redis, token, confirmed, caller)
+            raise
     if confirmed.mode == "permanent":
         receipt = engine.forget_permanently(confirmed.subjects, requested_by=requested_by, user_id=user_id)
         done = all(a.get("status") == "done" for a in receipt["adapters"].values())

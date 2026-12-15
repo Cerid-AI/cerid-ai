@@ -127,7 +127,7 @@ exports[`TrustScoreChip > snapshots > snapshot medium band 1`] = `
 >
   <svg
     aria-hidden="true"
-    class="lucide lucide-shield-alert h-3.5 w-3.5 shrink-0"
+    class="lucide lucide-shield-exclamation-point lucide-shield-alert h-3.5 w-3.5 shrink-0"
     fill="none"
     height="24"
     stroke="currentColor"

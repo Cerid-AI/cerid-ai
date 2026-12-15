@@ -19,9 +19,9 @@ applyPersistedAppearance()
 // Before anything fetches: a refused request sends the browser to sign in.
 watchWebPort()
 
-// Fire-and-forget Sentry init (no-ops when VITE_SENTRY_DSN_WEB is unset
-// or we're in DEV mode). Doesn't block render — the rest of the app
-// can mount before the SDK chunk loads.
+// Fire-and-forget error reporting. A DSN loads Sentry; an empty DSN in a
+// production build posts to /api/mcp/client-errors. Dev mode stays quiet.
+// Doesn't block render — the rest of the app can mount before the SDK chunk loads.
 void initSentry()
 
 // Stale-chunk recovery. Lazy-loaded panes (Sources/Subjects/Settings) are

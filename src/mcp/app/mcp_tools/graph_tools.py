@@ -6,7 +6,7 @@
 The Neo4j graph has been accumulating `:Artifact` + relationship data
 since v0.83. These tools surface that latent value via the MCP
 interface so LLMs can reason about connection structure, not just
-chunk content. GDS 2026.09.0 is enabled (`NEO4J_PLUGINS` includes
+chunk content. GDS follows the `neo4j:2026.10.1-community` image (`NEO4J_PLUGINS` includes
 ``graph-data-science``) so the community-detection tool runs at
 production speed.
 

@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from lib.kb_cleanup import KbCleanup
+from lib.settings_guard import restore_settings_after
 from lib.target import resolve_target
 
 MCP_BASE_URL = resolve_target().mcp_base
@@ -42,6 +43,13 @@ def kb_cleanup():
         yield cleanup
         failed = cleanup.delete_all()
         assert not failed, f"beta cleanup left artifacts behind: {failed}"
+
+
+@pytest.fixture()
+def settings_restore(client: httpx.Client):
+    """Leave user/settings.json, including updated_at, as this test found it."""
+    with restore_settings_after(client):
+        yield
 
 
 @pytest.fixture()

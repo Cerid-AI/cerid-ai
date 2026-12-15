@@ -18,6 +18,11 @@ from core.utils.time import utcnow_iso
 logger = logging.getLogger("ai-companion.graph")
 
 
+# A writer no ingest vouched for: an unstamped caller, a node recovered from
+# Chroma, or a node from before ``writers``. It is never a sole writer.
+UNKNOWN_WRITER = "?"
+
+
 def create_artifact(
     driver,
     artifact_id: str,
@@ -34,8 +39,23 @@ def create_artifact(
     client_source: str = "",
     external_id: str = "",
     source_kind: str = "",
+    writer: str | None = None,
+    permanode_id: str | None = None,
+    reference_state: str | None = None,
+    sensitivity: str | None = None,
 ) -> str:
     """Create an Artifact node and link it to its Domain (and optionally SubCategory/Tags).
+
+    ``permanode_id`` (with its ``reference_state`` and ``sensitivity``) is
+    set in the same transaction that creates the node, so the
+    ``artifact_permanode_id_unique`` constraint refuses a second artifact for
+    one id before anything commits. A matched node keeps an id it already
+    holds.
+
+    ``writer`` is recorded in ``writers`` in the same transaction, on create
+    and on a match. None records ``client_source``; a caller that cannot
+    vouch for who wrote the content (recovery from Chroma) passes
+    ``UNKNOWN_WRITER``.
 
     ``external_id`` + ``source_kind`` (AF-052) record the stable external
     identifier a connector assigned to this artifact (Apple Notes id, Mail
@@ -66,7 +86,11 @@ def create_artifact(
             client_source=client_source,
             external_id=external_id or "",
             source_kind=source_kind or "",
+            writer=(client_source or UNKNOWN_WRITER) if writer is None else (writer or UNKNOWN_WRITER),
             now=now,
+            permanode_id=permanode_id or None,
+            reference_state=(reference_state or None) if permanode_id else None,
+            sensitivity=(sensitivity or None) if permanode_id else None,
         )
 
 
@@ -87,7 +111,11 @@ def _create_artifact_tx(
     client_source: str,
     external_id: str,
     source_kind: str,
+    writer: str,
     now: str,
+    permanode_id: str | None = None,
+    reference_state: str | None = None,
+    sensitivity: str | None = None,
 ) -> str:
     """``create_artifact``'s managed-transaction body — see :func:`create_artifact`.
 
@@ -118,13 +146,23 @@ def _create_artifact_tx(
             content_hash: $content_hash,
             quality_score: $quality_score,
             client_source: $client_source,
+            writers: [$writer],
             ingested_at: $ingested_at,
             updated_at: $ingested_at
-        }
+        },
+            a.permanode_id = $permanode_id,
+            a.reference_state = $reference_state,
+            a.sensitivity = $sensitivity
         ON MATCH SET
             a.updated_at = $ingested_at,
             a.chunk_count = $chunk_count,
-            a.chunk_ids = $chunk_ids_json
+            a.chunk_ids = $chunk_ids_json,
+            a.writers = CASE WHEN $writer IN coalesce(a.writers, [$unknown])
+                THEN coalesce(a.writers, [$unknown])
+                ELSE coalesce(a.writers, [$unknown]) + $writer END,
+            a.permanode_id = coalesce(a.permanode_id, $permanode_id),
+            a.reference_state = coalesce(a.reference_state, $reference_state),
+            a.sensitivity = coalesce(a.sensitivity, $sensitivity)
         // external_id / source_kind land on both create and match: a
         // content-addressed node first written by a filename/upload path
         // (no external_id) must still gain the identifier when the same
@@ -149,7 +187,12 @@ def _create_artifact_tx(
         client_source=client_source,
         external_id=external_id,
         source_kind=source_kind,
+        writer=writer,
+        unknown=UNKNOWN_WRITER,
         ingested_at=now,
+        permanode_id=permanode_id,
+        reference_state=reference_state,
+        sensitivity=sensitivity,
     )
     record = result.single()
     aid = record["id"] if record else artifact_id
@@ -243,16 +286,58 @@ def set_artifact_properties(
 _REINGEST_FIELDS = (
     "RETURN a.id AS id, a.content_hash AS content_hash, a.chunk_ids AS chunk_ids, "
     "a.version AS version, a.versions AS versions, a.ingested_at AS ingested_at, "
-    "a.source_path AS source_path"
+    "a.source_path AS source_path, a.permanode_id AS permanode_id, "
+    "a.reference_state AS reference_state, a.claim_id AS claim_id, a.cited_at AS cited_at, "
+    "a.sensitivity AS sensitivity"
 )
+
+_REINGEST_KEYS = (
+    "id", "content_hash", "chunk_ids", "version", "versions", "ingested_at", "source_path",
+)
+_CITATION_KEYS = ("permanode_id", "reference_state", "claim_id", "cited_at", "sensitivity")
+
+
+def _record_get(record: Any, key: str) -> Any:
+    getter = getattr(record, "get", None)
+    if not callable(getter):
+        return record[key]
+    try:
+        return getter(key, None)
+    except TypeError:
+        return getter(key)
+
+
+_MISSING = object()
+
+
+def _record_contains(record: Any, key: str) -> bool:
+    """True when ``key`` is a field of the row, including a null field.
+
+    A Neo4j record from the reingest query has every returned column. A
+    mapping that omits a column is not that row: treating the omission as a
+    null content hash rewrites a new document as a new version of another.
+    """
+    getter = getattr(record, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, _MISSING) is not _MISSING
+        except TypeError:
+            pass
+    try:
+        return key in record
+    except TypeError:
+        return False
 
 
 def _reingest_record(record: Any) -> dict[str, Any] | None:
-    if not record:
+    if not record or any(not _record_contains(record, key) for key in _REINGEST_KEYS):
         return None
-    return {k: record[k] for k in (
-        "id", "content_hash", "chunk_ids", "version", "versions", "ingested_at", "source_path",
-    )}
+    row = {k: _record_get(record, k) for k in _REINGEST_KEYS}
+    for key in _CITATION_KEYS:
+        value = _record_get(record, key)
+        if isinstance(value, str) and value:
+            row[key] = value
+    return row
 
 
 def get_artifact_versions(driver, artifact_id: str) -> dict[str, Any] | None:
@@ -306,6 +391,75 @@ def link_upload(driver, artifact_id: str, conversation_id: str, *, existing: boo
             "MERGE (a)-[u:UPLOADED_IN]->(c) ON CREATE SET u.at = $now, u.existing = $existing",
             aid=artifact_id, cid=conversation_id, now=utcnow_iso(), existing=existing,
         )
+
+
+def find_artifact_by_permanode_id(driver, permanode_id: str) -> dict[str, Any] | None:
+    """The artifact that holds this permanode id, including a gone reference.
+
+    One id maps to one artifact. The match is not limited to
+    ``reference_state = current``: a file that is no longer current still
+    holds the id, and a second offer must return that artifact.
+    """
+    if not permanode_id:
+        return None
+    with driver.session() as session:
+        record = session.run(
+            "MATCH (a:Artifact {permanode_id: $permanode_id}) "
+            "RETURN a.id AS id, a.filename AS filename, a.domain AS domain, "
+            "a.content_hash AS content_hash, a.reference_state AS reference_state "
+            "ORDER BY a.ingested_at ASC LIMIT 1",
+            permanode_id=permanode_id,
+        ).single()
+    if not record:
+        return None
+    return {
+        "id": record["id"],
+        "filename": record.get("filename") or "",
+        "domain": record.get("domain") or "",
+        "content_hash": record.get("content_hash") or "",
+        "reference_state": record.get("reference_state") or "",
+    }
+
+
+def bind_permanode_id(driver, artifact_id: str, permanode_id: str) -> str | None:
+    """Give the artifact ``permanode_id`` unless it already holds one, in one statement.
+
+    Returns the id the artifact holds afterwards, or None when no node
+    matched. Two racing binds cannot both win: the read and the write are one
+    ``SET``, and the uniqueness constraint refuses an id another artifact holds.
+    """
+    with driver.session() as session:
+        record = session.run(
+            "MATCH (a:Artifact {id: $id}) "
+            "SET a.permanode_id = coalesce(a.permanode_id, $pid) "
+            "RETURN a.permanode_id AS permanode_id",
+            id=artifact_id,
+            pid=permanode_id,
+        ).single()
+    return str(record["permanode_id"]) if record else None
+
+
+def get_artifact_citation(driver, artifact_id: str) -> dict[str, Any] | None:
+    """The citation fields on one artifact: domain, permanode id, reference state."""
+    if not artifact_id:
+        return None
+    with driver.session() as session:
+        record = session.run(
+            "MATCH (a:Artifact {id: $id}) "
+            "OPTIONAL MATCH (a)-[:BELONGS_TO]->(d:Domain) "
+            "RETURN a.id AS id, coalesce(d.name, a.domain) AS domain, "
+            "a.permanode_id AS permanode_id, a.reference_state AS reference_state "
+            "LIMIT 1",
+            id=artifact_id,
+        ).single()
+    if not record:
+        return None
+    return {
+        "id": record["id"],
+        "domain": record.get("domain") or "",
+        "permanode_id": record.get("permanode_id") or "",
+        "reference_state": record.get("reference_state") or "",
+    }
 
 
 def find_artifact_by_source_path(driver, source_path: str, domain: str) -> dict[str, Any] | None:
@@ -415,7 +569,7 @@ def get_artifact(driver, artifact_id: str) -> dict[str, Any] | None:
             "a.keywords AS keywords, a.summary AS summary, "
             "a.chunk_count AS chunk_count, a.chunk_ids AS chunk_ids, "
             "a.ingested_at AS ingested_at, a.recategorized_at AS recategorized_at, "
-            "d.name AS domain_name",
+            "a.client_source AS client_source, a.writers AS writers, d.name AS domain_name",
             artifact_id=artifact_id,
         )
         record = result.single()
@@ -433,12 +587,71 @@ def get_artifact(driver, artifact_id: str) -> dict[str, Any] | None:
             "chunk_ids": record["chunk_ids"],
             "ingested_at": record["ingested_at"],
             "recategorized_at": record["recategorized_at"],
+            "client_source": record["client_source"] or "",
+            "writers": list(record["writers"] or []),
         }
+
+
+def add_writer(driver, artifact_id: str, client: str) -> bool:
+    """Record ``client`` among the consumers whose ingest landed on this artifact.
+
+    The id is content-addressed, so a second consumer's identical text, a
+    same-name re-ingest or a near duplicate lands on the first writer's node.
+    A node from before ``writers`` starts from ``UNKNOWN_WRITER``, since who
+    else wrote it then was never recorded, and an unstamped writer is
+    ``UNKNOWN_WRITER``, never nobody.
+
+    Returns whether a node took the writer. A node a sole writer has claimed
+    for removal (``removal_pending``) takes none, and neither does a missing
+    node; the caller decides what that ingest becomes.
+    """
+    with driver.session() as session:
+        record = session.run(
+            "MATCH (a:Artifact {id: $artifact_id}) "
+            "WHERE a.removal_pending IS NULL "
+            "WITH a, coalesce(a.writers, [$unknown]) AS known "
+            "SET a.writers = CASE WHEN $writer IN known THEN known ELSE known + $writer END "
+            "RETURN a.id AS id",
+            artifact_id=artifact_id,
+            writer=client or UNKNOWN_WRITER,
+            unknown=UNKNOWN_WRITER,
+        ).single()
+    return record is not None
+
+
+def claim_removal(driver, artifact_id: str, client: str) -> bool:
+    """Mark the artifact as being removed by ``client``, only while ``client``
+    is its one recorded writer. One statement: a writer added after this
+    cannot be purged with it, because ``add_writer`` skips a claimed node."""
+    if not client:
+        return False
+    with driver.session() as session:
+        record = session.run(
+            "MATCH (a:Artifact {id: $artifact_id}) "
+            "WHERE a.writers = [$client] AND a.removal_pending IS NULL "
+            "SET a.removal_pending = $client RETURN a.id AS id",
+            artifact_id=artifact_id,
+            client=client,
+        ).single()
+    return record is not None
+
+
+def release_removal(driver, artifact_id: str, client: str) -> None:
+    """Drop ``client``'s removal claim when the removal did not start."""
+    with driver.session() as session:
+        session.run(
+            "MATCH (a:Artifact {id: $artifact_id}) WHERE a.removal_pending = $client "
+            "REMOVE a.removal_pending",
+            artifact_id=artifact_id,
+            client=client,
+        )
 
 
 def list_artifacts(
     driver,
     domain: str | None = None,
+    domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
     sub_category: str | None = None,
     tag: str | None = None,
     client_source: str | None = None,
@@ -480,6 +693,13 @@ def list_artifacts(
     if domain:
         conditions.append("d.name = $domain")
         params["domain"] = domain
+    if domains is not None:
+        # A consumer's wall: only these domains, and none when it is empty.
+        conditions.append("d.name IN $domains")
+        params["domains"] = list(domains)
+    if exclude_domains:
+        conditions.append("NOT d.name IN $exclude_domains")
+        params["exclude_domains"] = list(exclude_domains)
     if sub_category:
         conditions.append("a.sub_category = $sub_category")
         params["sub_category"] = sub_category
@@ -550,6 +770,8 @@ def list_artifacts(
 def count_artifacts(
     driver,
     domain: str | None = None,
+    domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
     sub_category: str | None = None,
     tag: str | None = None,
     client_source: str | None = None,
@@ -588,6 +810,13 @@ def count_artifacts(
     if domain:
         conditions.append("d.name = $domain")
         params["domain"] = domain
+    if domains is not None:
+        # A consumer's wall: only these domains, and none when it is empty.
+        conditions.append("d.name IN $domains")
+        params["domains"] = list(domains)
+    if exclude_domains:
+        conditions.append("NOT d.name IN $exclude_domains")
+        params["exclude_domains"] = list(exclude_domains)
     if sub_category:
         conditions.append("a.sub_category = $sub_category")
         params["sub_category"] = sub_category

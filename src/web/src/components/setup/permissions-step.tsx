@@ -36,6 +36,7 @@ import {
   Image as ImageIcon,
   Lock,
   ExternalLink,
+  ShieldQuestion,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
@@ -56,8 +57,10 @@ type Status =
   | "unknown"
 
 interface PermissionState {
-  category: Category
-  status: Status
+  // Widened to string at the bridge boundary: the desktop side may return a
+  // category (or status) this build doesn't know. Every entry must render.
+  category: string
+  status: Status | (string & {})
   required: boolean
   description: string
   /** Set when the desktop main process couldn't read this category's status. */
@@ -94,6 +97,13 @@ const NEEDS_SETTINGS_DEEP_LINK: Record<Category, string> = {
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
 }
 
+const FALLBACK_DEEP_LINK = "x-apple.systempreferences:com.apple.preference.security"
+
+const iconFor = (c: string): typeof Mic => ICONS[c as Category] ?? ShieldQuestion
+const labelFor = (c: string): string => LABELS[c as Category] ?? c
+const deepLinkFor = (c: string): string =>
+  NEEDS_SETTINGS_DEEP_LINK[c as Category] ?? FALLBACK_DEEP_LINK
+
 // The Window.cerid global is shared with apple-detail.tsx,
 // where the appleConnectors shape lives. Both declarations merge into the
 // same global Window.cerid, so we only declare the permissions surface
@@ -128,7 +138,7 @@ interface PermissionsStepProps {
 
 export function PermissionsStep({ onContinue, onSkip, hideIntro }: PermissionsStepProps) {
   const [states, setStates] = useState<PermissionState[] | null>(null)
-  const [loading, setLoading] = useState<Category | null>(null)
+  const [loading, setLoading] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const bridge = getCeridBridge()
@@ -162,7 +172,7 @@ export function PermissionsStep({ onContinue, onSkip, hideIntro }: PermissionsSt
   }, [refresh])
 
   const handleGrant = useCallback(
-    async (cat: Category, currentStatus: Status) => {
+    async (cat: string, currentStatus: string) => {
       if (!bridge) return
       setLoading(cat)
       setError(null)
@@ -170,7 +180,7 @@ export function PermissionsStep({ onContinue, onSkip, hideIntro }: PermissionsSt
         // If already denied, the system prompt won't reappear — go straight
         // to the Settings deep-link. Same for FDA (no prompt path ever).
         if (currentStatus === "denied" || cat === "full-disk-access") {
-          await bridge.app.openExternal(NEEDS_SETTINGS_DEEP_LINK[cat])
+          await bridge.app.openExternal(deepLinkFor(cat))
         } else {
           await bridge.permissions.request(cat)
         }
@@ -241,7 +251,7 @@ export function PermissionsStep({ onContinue, onSkip, hideIntro }: PermissionsSt
 
       <div className="space-y-2">
         {states.map((s) => {
-          const Icon = ICONS[s.category]
+          const Icon = iconFor(s.category)
           const isGranted = s.status === "granted" || s.status === "limited"
           const isDenied = s.status === "denied" || s.status === "restricted"
           const isFda = s.category === "full-disk-access"
@@ -261,7 +271,7 @@ export function PermissionsStep({ onContinue, onSkip, hideIntro }: PermissionsSt
                 <Icon className="w-5 h-5 text-muted-foreground flex-shrink-0 mt-0.5" />
                 <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="font-medium">{LABELS[s.category]}</span>
+                    <span className="font-medium">{labelFor(s.category)}</span>
                     {isGranted && (
                       <span className="inline-flex items-center gap-1 text-xs text-green-600">
                         <Check className="w-3 h-3" />

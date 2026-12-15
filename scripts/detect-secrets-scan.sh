@@ -9,6 +9,10 @@
 # specific line over adding a whole file here.
 # JSON has no comments, so a JSON file of model weight paths (whose repo names
 # with quantisation suffixes score as high-entropy base64) is excluded by name.
+# The vendored telemetry kit's VENDOR.json holds a source commit and file sha256
+# checksums, which score as high-entropy hex; it is excluded by name for the same reason.
+# The estate span vectors are the dotfiles contract copied byte for byte (a contract
+# test fails on drift); their fake key, token and card shapes are the backstop's cases.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -53,6 +57,8 @@ git ls-files -z | xargs -0 "$DS" scan \
   --exclude-files 'src/mcp/config/knowledge_packs\.json$' \
   --exclude-files 'stacks/mlx-inference/models\.json$' \
   --exclude-files 'stacks/mlx-inference/catalogs/[a-z]+\.json$' \
+  --exclude-files 'telemetry_kit/VENDOR\.json$' \
+  --exclude-files 'src/mcp/tests/fixtures/estate-span-vectors\.json$' \
   > "$TMPFILE"
 
 # xargs may have run the scan more than once (its command buffer is 128 KiB in

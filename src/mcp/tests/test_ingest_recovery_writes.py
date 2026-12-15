@@ -71,6 +71,7 @@ class _Session:
                 "sub_category": "", "tags": "[]", "keywords": "[]", "summary": "",
                 "chunk_count": node["chunk_count"], "chunk_ids": node["chunk_ids"],
                 "ingested_at": _OLD, "recategorized_at": None, "domain_name": "coding",
+                "client_source": "", "writers": None,
             }])
         return _Result([])
 

@@ -10,6 +10,8 @@ license-files = ["LICENSE"]
 target-version = "py312"
 line-length = 120
 src = ["src/mcp"]
+# The estate telemetry kit is vendored from cerid-stage, pinned by checksum in VENDOR.json, and never edited here.
+extend-exclude = ["src/mcp/core/telemetry_kit/estate_telemetry*.py", "stacks/mlx-inference/telemetry_kit/estate_telemetry*.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "BLE001"]
@@ -42,12 +44,18 @@ no_implicit_optional = true
 explicit_package_bases = true
 mypy_path = ["src/mcp"]
 
+# The vendored estate telemetry kit is never edited here; its type findings belong to the kit in cerid-stage.
+[[tool.mypy.overrides]]
+module = ["core.telemetry_kit.estate_telemetry", "core.telemetry_kit.estate_telemetry_metrics"]
+ignore_errors = true
+
 [tool.pytest.ini_options]
 testpaths = ["src/mcp/tests"]
 asyncio_mode = "auto"
 markers = [
     "unit: Fast tests with no external dependencies",
     "integration: Tests requiring Docker services (Neo4j, ChromaDB, Redis)",
+    "real_registry: Sees the span registry's real state (other tests run as if it were usable)",
     "eval: Evaluation harness — Monte Carlo, RAGAS, benchmarks (slow, optional)",
     "benchmark_slo: Latency SLO benchmarks — require a running MCP stack (excluded from default pytest run)",
     "preservation: Capability-preservation gates for the consolidation program — run against a live stack, merge-gate for every sprint. See tasks/2026-04-19-consolidation-program.md",

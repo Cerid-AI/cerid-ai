@@ -46,6 +46,34 @@ class TestCeridClientConstruction:
         assert "X-API-Key" not in headers
         client.close()
 
+    def test_each_call_mints_a_request_id_and_keeps_the_run_local(self) -> None:
+        client = CeridClient(
+            base_url="http://localhost:8888",
+            client_id="my-app",
+            run_id="run-1",
+        )
+        first = client._build_headers()
+        second = client._build_headers()
+        assert first["X-Request-ID"] != second["X-Request-ID"]
+        assert first["X-Anneal-Run"] == "run-1"
+        remote = CeridClient(
+            base_url="https://example.com",
+            client_id="my-app",
+            run_id="run-1",
+        )
+        assert "X-Anneal-Run" not in remote._build_headers()
+        request = httpx.Request("GET", "http://127.0.0.1:8888/sdk/v1/health")
+        client._stamp_request(request)
+        assert request.headers["X-Request-ID"]
+        assert request.headers["X-Anneal-Run"] == "run-1"
+        outsider = httpx.Request("GET", "https://example.com/sdk/v1/health")
+        outsider.headers["X-Anneal-Run"] = "run-1"
+        client._stamp_request(outsider)
+        assert outsider.headers["X-Request-ID"]
+        assert "X-Anneal-Run" not in outsider.headers
+        client.close()
+        remote.close()
+
     def test_headers_include_api_key_when_set(self) -> None:
         client = CeridClient(
             base_url="http://localhost:8888",
@@ -336,6 +364,43 @@ class TestKBResource:
         assert "domain=general" in captured["url"]
         assert captured["content_type"].startswith("multipart/form-data")
         assert captured["idem"] == "k-upload"
+
+    def test_ingest_document_posts_the_verdict_and_not_a_path(self) -> None:
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["content_type"] = request.headers.get("content-type", "")
+            captured["body"] = request.content.decode("latin1")
+            return httpx.Response(
+                200,
+                json={"status": "success", "artifact_id": "doc-1", "chunks": 1, "domain": "general"},
+            )
+
+        transport = httpx.MockTransport(handler)
+        with CeridClient(base_url="http://localhost:8888", client_id="cerid-anneal") as client:
+            client._http = httpx.Client(
+                headers=client._build_headers(),
+                timeout=client.timeout,
+                transport=transport,
+            )
+            result = client.kb.ingest_document(
+                "document.txt",
+                b"hello",
+                domain="general",
+                permanode_id="a" * 32,
+                sensitivity="ordinary",
+                decision="admit",
+                reason="extract-candidate",
+                verdict="extract-candidate",
+                idempotency_key="k-doc",
+            )
+        assert result.artifact_id == "doc-1"
+        assert captured["url"] == "http://localhost:8888/sdk/v1/ingest/document"
+        assert captured["content_type"].startswith("multipart/form-data")
+        assert "verdict" in captured["body"]
+        assert "extract-candidate" in captured["body"]
+        assert "/Volumes/" not in captured["body"]
 
     def test_json_post_still_sends_application_json(self) -> None:
         captured: dict[str, str] = {}

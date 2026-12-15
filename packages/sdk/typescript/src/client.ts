@@ -24,6 +24,24 @@
  *   client.system.healthDetailed() — GET /sdk/v1/health/detailed
  *   client.system.settings()    — GET  /sdk/v1/settings
  *   client.system.plugins()     — GET  /sdk/v1/plugins
+ *
+ * Estate deployments (an internal server; a public one answers 404):
+ *
+ *   client.spans.stats()        — GET  /sdk/v1/spans/stats
+ *   client.spans.mask()         — POST /sdk/v1/spans/mask         (grant span_mask; nothing stored)
+ *   client.spans.candidates()   — GET  /sdk/v1/spans/candidates   (grant span_review)
+ *   client.spans.settle()       — POST /sdk/v1/spans/settle       (grant span_review)
+ *   client.spans.unmask()       — POST /sdk/v1/spans/unmask       (grant unmask_spans + operatorKey)
+ *   client.spans.registryAdd() / registryRemove() — POST /sdk/v1/spans/registry (span_registry_write + operatorKey)
+ *   client.spans.registryList() — GET  /sdk/v1/spans/registry     (span_registry_write + operatorKey)
+ *   client.hub.artifacts()      — GET  /sdk/v1/artifacts          (the caller's read domains)
+ *   client.hub.briefs()         — GET  /sdk/v1/briefs             (hub_reads: briefs)
+ *   client.hub.automations()    — GET  /sdk/v1/automations        (hub_reads: automations)
+ *   client.hub.customAgents()   — GET  /sdk/v1/custom-agents      (hub_reads: custom_agents)
+ *   client.hub.workflows()      — GET  /sdk/v1/workflows          (hub_reads: workflows)
+ *   client.hub.activityStream() — GET  /sdk/v1/agents/activity/stream (hub_reads: activity; SSE)
+ *   client.conversations.write() — POST /sdk/v1/conversations    (grant conversation_write)
+ *   client.conversations.get()  — GET  /sdk/v1/conversations/{id} (grant conversation_export)
  */
 
 import { ProtocolVersionError, raiseForStatus } from "./errors.js";
@@ -61,11 +79,43 @@ import type {
   SearchResponse,
   SettingsResponse,
   TaxonomyResponse,
+  ArtifactListParams,
+  ConversationExport,
+  ConversationWrite,
+  ConversationWriteResponse,
+  SettleSpanRequest,
+  SettleSpanResponse,
+  SpanCandidate,
+  SpanStatsResponse,
+  UnmaskSpansResponse,
+  RegistryEntryKind,
+  RegistryEntryResponse,
+  RegistryListResponse,
+  MaskTextsResponse,
 } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+const LOCAL_HOSTS = new Set(["localhost", "host.docker.internal"]);
+
+/** A destination on this machine. A dotted host that is not loopback is not. */
+export function isLocalServiceUrl(url: string): boolean {
+  let host: string | null = null;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  host = host.toLowerCase().replace(/\.$/, "");
+  if (LOCAL_HOSTS.has(host)) return true;
+  if (host === "::1" || host === "[::1]") return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    return host === "127.0.0.1" || host.startsWith("127.");
+  }
+  return !host.includes(".");
+}
 
 class BaseResource {
   constructor(
@@ -73,25 +123,34 @@ class BaseResource {
     protected readonly _headers: Record<string, string>,
     protected readonly _fetch: typeof globalThis.fetch,
     protected readonly _timeoutMs?: number,
+    protected readonly _runId?: string,
   ) {}
+
+  protected _withTracing(headers: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = { ...headers, "X-Request-ID": crypto.randomUUID() };
+    if (this._runId && isLocalServiceUrl(this._baseUrl)) {
+      out["X-Anneal-Run"] = this._runId;
+    }
+    return out;
+  }
 
   private _signal(opts?: RequestOptions): AbortSignal | undefined {
     const ms = opts?.timeoutMs ?? this._timeoutMs;
     return ms ? AbortSignal.timeout(ms) : undefined;
   }
 
-  private _jsonHeaders(opts?: RequestOptions, write = false): Record<string, string> {
-    const headers: Record<string, string> = { ...this._headers, "Content-Type": "application/json" };
+  private _jsonHeaders(opts?: RequestOptions, write = false, extra?: Record<string, string>): Record<string, string> {
+    const headers: Record<string, string> = { ...this._headers, ...extra, "Content-Type": "application/json" };
     if (write) {
       headers["Idempotency-Key"] = opts?.idempotencyKey ?? crypto.randomUUID();
     }
-    return headers;
+    return this._withTracing(headers);
   }
 
-  protected async _get<T>(path: string, opts?: RequestOptions): Promise<T> {
+  protected async _get<T>(path: string, opts?: RequestOptions, extra?: Record<string, string>): Promise<T> {
     const response = await this._fetch(`${this._baseUrl}${path}`, {
       method: "GET",
-      headers: this._headers,
+      headers: this._withTracing({ ...this._headers, ...extra }),
       signal: this._signal(opts),
     });
     await raiseForStatus(response);
@@ -109,10 +168,11 @@ class BaseResource {
     body: unknown,
     opts?: RequestOptions,
     write = false,
+    extra?: Record<string, string>,
   ): Promise<{ status: number; data: T }> {
     const response = await this._fetch(`${this._baseUrl}${path}`, {
       method: "POST",
-      headers: this._jsonHeaders(opts, write),
+      headers: this._jsonHeaders(opts, write, extra),
       body: JSON.stringify(body),
       signal: this._signal(opts),
     });
@@ -121,10 +181,10 @@ class BaseResource {
   }
 
   protected async _delete<T>(path: string, opts?: RequestOptions): Promise<T> {
-    const headers: Record<string, string> = {
+    const headers = this._withTracing({
       ...this._headers,
       "Idempotency-Key": opts?.idempotencyKey ?? crypto.randomUUID(),
-    };
+    });
     const response = await this._fetch(`${this._baseUrl}${path}`, {
       method: "DELETE",
       headers,
@@ -178,11 +238,58 @@ export class KBResource extends BaseResource {
     if (params?.tags) url.searchParams.set("tags", params.tags);
     if (params?.sub_category) url.searchParams.set("sub_category", params.sub_category);
     if (params?.categorize_mode) url.searchParams.set("categorize_mode", params.categorize_mode);
-    const headers: Record<string, string> = { ...this._headers };
-    headers["Idempotency-Key"] = opts?.idempotencyKey ?? crypto.randomUUID();
+    const headers = this._withTracing({
+      ...this._headers,
+      "Idempotency-Key": opts?.idempotencyKey ?? crypto.randomUUID(),
+    });
     delete headers["Content-Type"];
     const ms = opts?.timeoutMs ?? this._timeoutMs;
     const response = await this._fetch(url.toString(), {
+      method: "POST",
+      headers,
+      body: form,
+      signal: ms ? AbortSignal.timeout(ms) : undefined,
+    });
+    await raiseForStatus(response);
+    return (await response.json()) as IngestResponse;
+  }
+
+  /** Multipart document ingest via POST /sdk/v1/ingest/document.
+   * The bytes are the upload. The server keeps what `verdict` allows. */
+  async ingestDocument(
+    filename: string,
+    content: Blob | ArrayBuffer | Uint8Array,
+    params: {
+      domain: string;
+      permanodeId: string;
+      sensitivity: string;
+      decision: string;
+      reason: string;
+      verdict: string;
+      title?: string;
+    },
+    opts?: RequestOptions,
+  ): Promise<IngestResponse> {
+    const form = new FormData();
+    const blob =
+      content instanceof Blob
+        ? content
+        : new Blob([content as BlobPart]);
+    form.append("file", blob, filename);
+    form.append("domain", params.domain);
+    form.append("permanode_id", params.permanodeId);
+    form.append("sensitivity", params.sensitivity);
+    form.append("decision", params.decision);
+    form.append("reason", params.reason);
+    form.append("verdict", params.verdict);
+    form.append("title", params.title ?? "");
+    const headers = this._withTracing({
+      ...this._headers,
+      "Idempotency-Key": opts?.idempotencyKey ?? crypto.randomUUID(),
+    });
+    delete headers["Content-Type"];
+    const ms = opts?.timeoutMs ?? this._timeoutMs;
+    const response = await this._fetch(`${this._baseUrl}/sdk/v1/ingest/document`, {
       method: "POST",
       headers,
       body: form,
@@ -354,6 +461,142 @@ export class SystemResource extends BaseResource {
   }
 }
 
+function queryString(params: Record<string, string | number | undefined>): string {
+  const pairs = Object.entries(params).filter(([, v]) => v !== undefined) as Array<[string, string | number]>;
+  return pairs.length ? `?${new URLSearchParams(pairs.map(([k, v]) => [k, String(v)])).toString()}` : "";
+}
+
+/** Protected spans: counts, the review ladder's candidates and verdicts, and audited unmask. */
+export class SpansResource extends BaseResource {
+  private _operatorKey?: string;
+
+  /** @internal */
+  withOperatorKey(key?: string): this {
+    this._operatorKey = key;
+    return this;
+  }
+
+  /** Counts by kind, certainty and state; no value and no context. */
+  async stats(opts?: RequestOptions): Promise<SpanStatsResponse> {
+    return this._get<SpanStatsResponse>("/sdk/v1/spans/stats", opts);
+  }
+
+  /**
+   * Mask up to 32 texts (64k characters each) in prompt form before a cloud
+   * prompt. Nothing is stored; each call is audited by counts. Needs the
+   * `span_mask` grant. A 503 means the registry is unusable (do not send the
+   * text to a cloud model); 422 is enumeration-shaped input; 429 a candidate cap.
+   */
+  async mask(texts: string[], opts?: RequestOptions): Promise<MaskTextsResponse> {
+    return this._post<MaskTextsResponse>("/sdk/v1/spans/mask", { texts }, opts);
+  }
+
+  /** Open candidates, oldest first. Needs the `span_review` grant. */
+  async candidates(params: { limit?: number } = {}, opts?: RequestOptions): Promise<SpanCandidate[]> {
+    return this._get<SpanCandidate[]>(`/sdk/v1/spans/candidates${queryString({ limit: params.limit })}`, opts);
+  }
+
+  /** Settle one candidate. Needs the `span_review` grant. */
+  async settle(params: SettleSpanRequest, opts?: RequestOptions): Promise<SettleSpanResponse> {
+    return this._post<SettleSpanResponse>("/sdk/v1/spans/settle", params, opts, true);
+  }
+
+  /**
+   * Values for span ids, after the server writes an audit row naming this
+   * client, the ids and `reason` (a Deck unmask passes "operator deck").
+   * Needs the `unmask_spans` grant and the client's `operatorKey`.
+   */
+  async unmask(spanIds: string[], reason: string, opts?: RequestOptions): Promise<UnmaskSpansResponse> {
+    const extra: Record<string, string> = {};
+    if (this._operatorKey) extra["X-Operator-Key"] = this._operatorKey;
+    const { data } = await this._postWithStatus<UnmaskSpansResponse>(
+      "/sdk/v1/spans/unmask", { span_ids: spanIds, reason }, opts, true, extra,
+    );
+    return data;
+  }
+
+  private _operatorHeaders(): Record<string, string> {
+    return this._operatorKey ? { "X-Operator-Key": this._operatorKey } : {};
+  }
+
+  /**
+   * Register a known value the operator entered (the Deck's personal-data
+   * entry). The server hashes it at once and never stores, logs or echoes it;
+   * a bad shape is a 422 whose reason never quotes the value. Account numbers
+   * are refused (they are ordinary). Needs `span_registry_write` and the
+   * client's `operatorKey`.
+   */
+  async registryAdd(kind: RegistryEntryKind, value: string, opts?: RequestOptions): Promise<RegistryEntryResponse> {
+    const { data } = await this._postWithStatus<RegistryEntryResponse>(
+      "/sdk/v1/spans/registry", { kind, value, action: "add" }, opts, true, this._operatorHeaders(),
+    );
+    return data;
+  }
+
+  /** Remove a registered value of this kind. Same grant and key as `registryAdd`. */
+  async registryRemove(kind: RegistryEntryKind, value: string, opts?: RequestOptions): Promise<RegistryEntryResponse> {
+    const { data } = await this._postWithStatus<RegistryEntryResponse>(
+      "/sdk/v1/spans/registry", { kind, value, action: "remove" }, opts, true, this._operatorHeaders(),
+    );
+    return data;
+  }
+
+  /** Counts by kind and source, and each operator-added entry; no hash and no value. */
+  async registryList(opts?: RequestOptions): Promise<RegistryListResponse> {
+    return this._get<RegistryListResponse>("/sdk/v1/spans/registry", opts, this._operatorHeaders());
+  }
+}
+
+/** The orchestrator hub's reads, scoped to the calling consumer. */
+export class HubResource extends BaseResource {
+  /** Artifacts in the caller's read domains, newest first. */
+  async artifacts(params: ArtifactListParams = {}, opts?: RequestOptions): Promise<Array<Record<string, unknown>>> {
+    const qs = queryString({ domain: params.domain, limit: params.limit, offset: params.offset });
+    return this._get<Array<Record<string, unknown>>>(`/sdk/v1/artifacts${qs}`, opts);
+  }
+
+  async briefs(kind: "daily" | "weekly", limit = 1, opts?: RequestOptions): Promise<Array<Record<string, unknown>>> {
+    return this._get<Array<Record<string, unknown>>>(`/sdk/v1/briefs${queryString({ kind, limit })}`, opts);
+  }
+
+  async automations(opts?: RequestOptions): Promise<unknown[]> {
+    return this._get<unknown[]>("/sdk/v1/automations", opts);
+  }
+
+  async customAgents(params: { limit?: number; offset?: number } = {}, opts?: RequestOptions): Promise<Record<string, unknown>> {
+    const qs = queryString({ limit: params.limit, offset: params.offset });
+    return this._get<Record<string, unknown>>(`/sdk/v1/custom-agents${qs}`, opts);
+  }
+
+  async workflows(opts?: RequestOptions): Promise<Record<string, unknown>> {
+    return this._get<Record<string, unknown>>("/sdk/v1/workflows", opts);
+  }
+
+  /** The agent activity SSE stream, as the raw response for the caller to read. */
+  async activityStream(signal?: AbortSignal): Promise<Response> {
+    const response = await this._fetch(`${this._baseUrl}/sdk/v1/agents/activity/stream`, {
+      method: "GET",
+      headers: this._withTracing({ ...this._headers, Accept: "text/event-stream" }),
+      signal,
+    });
+    await raiseForStatus(response);
+    return response;
+  }
+}
+
+/** A client's own conversations, stored masked in Cerid. */
+export class ConversationsResource extends BaseResource {
+  /** Store or replace one of this client's conversations. Needs `conversation_write`. */
+  async write(conversation: ConversationWrite, opts?: RequestOptions): Promise<ConversationWriteResponse> {
+    return this._post<ConversationWriteResponse>("/sdk/v1/conversations", conversation, opts, true);
+  }
+
+  /** One conversation and the sources this caller may read. Needs `conversation_export`. */
+  async get(conversationId: string, opts?: RequestOptions): Promise<ConversationExport> {
+    return this._get<ConversationExport>(`/sdk/v1/conversations/${encodeURIComponent(conversationId)}`, opts);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main client
 // ---------------------------------------------------------------------------
@@ -364,6 +607,9 @@ export class CeridClient {
   public readonly memory: MemoryResource;
   public readonly system: SystemResource;
   public readonly llm: LLMResource;
+  public readonly spans: SpansResource;
+  public readonly hub: HubResource;
+  public readonly conversations: ConversationsResource;
 
   constructor(options: CeridClientOptions) {
     const baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -375,11 +621,20 @@ export class CeridClient {
     if (options.apiKey) {
       headers["X-API-Key"] = options.apiKey;
     }
+    if (options.clientKey) {
+      headers["X-Client-Key"] = options.clientKey;
+    }
 
-    this.kb = new KBResource(baseUrl, headers, fetchFn, options.timeoutMs);
-    this.verify = new VerifyResource(baseUrl, headers, fetchFn, options.timeoutMs);
-    this.memory = new MemoryResource(baseUrl, headers, fetchFn, options.timeoutMs);
-    this.system = new SystemResource(baseUrl, headers, fetchFn, options.timeoutMs);
-    this.llm = new LLMResource(baseUrl, headers, fetchFn, options.timeoutMs);
+    const runId = options.runId;
+    this.kb = new KBResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.verify = new VerifyResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.memory = new MemoryResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.system = new SystemResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.llm = new LLMResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.spans = new SpansResource(baseUrl, headers, fetchFn, options.timeoutMs, runId).withOperatorKey(
+      options.operatorKey,
+    );
+    this.hub = new HubResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
+    this.conversations = new ConversationsResource(baseUrl, headers, fetchFn, options.timeoutMs, runId);
   }
 }

@@ -82,7 +82,7 @@ src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:206
 src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:225
 src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:291
 src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:338
-src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:876
+src/web/src/components/subjects/atlas/decomposition/DecompositionIcicle.tsx:882
 
 # --- Section: Workflow editor + canvas chrome --------------------------------
 # Dropdown widths and SVG geometry tuned to fit agent/node names exactly.

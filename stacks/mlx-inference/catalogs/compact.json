@@ -37,7 +37,7 @@
     "llama3.2:3b": "small"
   },
   "tiers": {
-    "small": {"max_active": null, "prompt_cache_gib": 1, "prefill_chunk": 512},
-    "default": {"max_active": 2, "prompt_cache_gib": 2, "prefill_chunk": 512}
+    "small": {"max_active": 4, "prompt_cache_gib": 1, "prefill_chunk": 512, "max_prompt_tokens": 32768},
+    "default": {"max_active": 2, "prompt_cache_gib": 2, "prefill_chunk": 512, "max_prompt_tokens": 65536}
   }
 }

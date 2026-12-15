@@ -95,6 +95,12 @@ class TestIngestDerivesTitles:
                     mock_graph)
         self._ingest("# Rollout checklist\n\n1. freeze\n2. tag")
         assert self._created_filename(mock_graph) == "Rollout checklist"
+        collection = mock_chroma.return_value.get_or_create_collection.return_value
+        metas = collection.upsert.call_args.kwargs["metadatas"]
+        assert metas
+        assert all(m.get("filename") == "Rollout checklist" for m in metas)
+        # title_derived is not stamped. Values already stored are left alone.
+        assert all("title_derived" not in m for m in metas)
 
     def test_caller_title_wins_over_content(
         self, mock_cat, mock_meta, mock_chroma, mock_neo4j, mock_redis, mock_graph,

@@ -175,3 +175,8 @@ stacks/gateway/hub/web/dist/
 stacks/gateway/hub/desktop/node_modules/
 stacks/gateway/hub/desktop/out/
 stacks/gateway/hub/desktop/release/
+
+# Test artifact (sqlite-style session file)
+src/mcp/:memory:.ses
+/:memory:.ses
+.env-eval

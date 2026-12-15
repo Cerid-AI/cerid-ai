@@ -171,8 +171,8 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     # --- app/services/private_mode.py — fail-open privacy -----------------
     ("private_mode: fail open to level 0 when Redis errors",
      "src/mcp/app/services/private_mode.py",
-     "        return _last_known_level",
-     "        return 0"),
+     "        held = _last_known_level if is_global else _last_known_user_levels.get(key, 0)",
+     "        held = 0"),
 
     # --- app/routers/graph.py — archived-content leak ---------------------
     ("graph: stop excluding archived artifacts from the timeline track",

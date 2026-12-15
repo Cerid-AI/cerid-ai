@@ -65,6 +65,21 @@ def build_request_context(
     consumer_strict = bool(consumer.get("strict_domains", False))
     effective_strict = bool(strict_domains) if strict_domains else consumer_strict
     level = private_level if private_level is not None else get_private_mode_level()
+    # Absent key stays None so RequestContext.allows_memory_write derives it
+    # (True only when conversations is writable). An explicit bool wins.
+    memory_write = bool(consumer["memory_write"]) if "memory_write" in consumer else None
+    # Same presence test as memory_write: [] is a grant of no corpus domain,
+    # not the absent-key path. An explicit None is treated as absent.
+    if "write_domains" in consumer and consumer["write_domains"] is not None:
+        write_domains = tuple(consumer["write_domains"])
+    else:
+        write_domains = None
+    # Same presence test: [] adds no domain, and an explicit None is absent.
+    # The read allow-list is ``allowed`` above and does not include this key.
+    if "write_only_domains" in consumer and consumer["write_only_domains"] is not None:
+        write_only_domains = tuple(consumer["write_only_domains"])
+    else:
+        write_only_domains = None
 
     return RequestContext(
         client_id=client_id,
@@ -79,4 +94,7 @@ def build_request_context(
         metadata_filter=metadata_filter,
         budget_seconds=budget_seconds,
         rag_mode=rag_mode,
+        memory_write=memory_write,
+        write_domains=write_domains,
+        write_only_domains=write_only_domains,
     )

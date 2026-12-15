@@ -259,6 +259,10 @@ class HypeBackfillJob(BaseJob):
                 if not (doc or "").strip():
                     counts["empty"] += 1
                     continue
+                if (meta or {}).get("derived_held") == "true":
+                    # Stored unmasked while the span store had no keys; the sweep releases it.
+                    counts["skipped"] += 1
+                    continue
                 artifact_id = (meta or {}).get("artifact_id", "")
                 try:
                     result = await index_chunk_with_hype(

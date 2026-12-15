@@ -369,7 +369,7 @@ export interface ProviderCredits {
   usage_weekly?: number
   usage_monthly?: number
   is_free_tier?: boolean
-  status?: "ok" | "low" | "exhausted" | "error"
+  status?: "ok" | "low" | "exhausted" | "error" | "invalid_key"
   warning?: string
   top_up_url?: string
   account_url?: string
@@ -565,6 +565,13 @@ export interface AgentQueryResponse {
   token_budget_used?: number
   graph_results?: number
   results: KBQueryResult[]
+  /**
+   * Generated answer, when the envelope carries one (`QueryEnvelope.answer`).
+   * `POST /agent/query` does not synthesize one: the retrieval return omits
+   * this key, a degraded envelope leaves it blank, and no request option
+   * (including `rag_mode`) fills it. Missing or blank means retrieval only.
+   */
+  answer?: string
   /** Elapsed wall-clock time for the query pipeline (ms). */
   execution_time_ms?: number
   source_breakdown?: SourceBreakdown
@@ -959,7 +966,6 @@ export interface ServerSettings {
   rerank_original_weight?: number
   pack_relevance_weight?: number
   // Task 1.2e — sensitive-domain retrieval opt-in (independent of Private Mode)
-  sensitive_domain_retrieval?: boolean
   temporal_half_life_days?: number
   temporal_recency_weight?: number
   // Advanced RAG pipeline (read-write)
@@ -1056,7 +1062,6 @@ export interface SettingsUpdate {
   rerank_original_weight?: number
   pack_relevance_weight?: number
   // Task 1.2e — sensitive-domain retrieval opt-in (independent of Private Mode)
-  sensitive_domain_retrieval?: boolean
   // Advanced RAG pipeline
   enable_contextual_chunks?: boolean
   enable_adaptive_retrieval?: boolean

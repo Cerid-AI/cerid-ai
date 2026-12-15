@@ -130,12 +130,21 @@ CHROMA_OUT_OF_CHANNEL: dict[str, str] = {
         "write-only provenance stamp on recategorize (artifacts.py, AF-064's "
         "writer); no reader by design"
     ),
+    "content_hash_version": (
+        "write-only provenance stamp (ingestion.py:358) marking which hash "
+        "definition a chunk's content hash used; no reader by design"
+    ),
     "domain": (
         "consumed as a Chroma where-filter (query_agent.py:105,915 scope "
         "clauses), not via metadata.get"
     ),
     "tenant_id": (
         "consumed as a Chroma where-filter (core tenancy scope), not via "
+        "metadata.get"
+    ),
+    "conversation_id": (
+        "consumed as a Chroma where-filter (content_lifecycle.py:378 "
+        "transcript index; session_summary.py:312 memory fetch), not via "
         "metadata.get"
     ),
     "summary": "read by artifact surfaces (routers/artifacts.py:260)",
@@ -194,20 +203,8 @@ ALLOWLIST: dict[str, str] = {
     # All WB-60 / KC-002 / KC-003 entries removed 2026-08-12: the connectors
     # now coerce every metadata value to a string (apple_calendar.ts,
     # apple_photos.ts, apple_reminders.ts), so the gate fails if the defect
-    # class returns.
-    "structured-ingest-metadata|non-string|apple_notes.ts:modified_at": (
-        "Gate false positive, not WB-60: apple_notes.ts declares two "
-        "interfaces that both have a modified_at field — AppleNote."
-        "modified_at: string (line 47, what ingestAppleNotes' `note` "
-        "parameter actually is) and NoteRow.modified_at: number | null "
-        "(line 234, the raw DB row before coreDataToIso() converts it to an "
-        "ISO string at line 339). _interface_field_types keys its map by "
-        "field name only, not per-interface, so it resolves note."
-        "modified_at against NoteRow's numeric type instead of AppleNote's "
-        "string type. At the actual write site (line 471) the value is "
-        "genuinely a string. Fixing this for real needs interface-scoped "
-        "field-type resolution in the gate, out of scope here."
-    ),
+    # class returns. The apple_notes.ts:modified_at entry was removed once
+    # it no longer matched a live violation.
 }
 
 # Keys that reach the chroma-metadata channel only through dynamic flow

@@ -79,10 +79,9 @@ async def test_a_restricted_consumer_is_not_handed_a_page_outside_its_wall(wiki_
 
 @pytest.mark.asyncio
 async def test_an_unscoped_query_is_not_handed_a_page_from_a_hidden_domain(wiki_page, monkeypatch):
-    """Sensitive domains (iMessage) need an opt-in; a page compiled from one is
-    as hidden as the domain itself."""
-    monkeypatch.setattr("core.agents.query_agent.sensitive_domains_opted_in", lambda: False)
-    wiki_page(_page(["imessage"], "imessage"))
+    """key_pii is read only under its grant; a page compiled from it is as
+    hidden as the domain itself."""
+    wiki_page(_page(["key_pii"], "key_pii"))
 
     result = await _ask(query=QUERY, context_sources=KB_ONLY)
 

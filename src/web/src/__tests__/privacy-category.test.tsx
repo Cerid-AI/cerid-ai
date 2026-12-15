@@ -33,7 +33,6 @@ const mockSettings: ServerSettings = {
   sync_backend: "",
   machine_id: "test",
   version: "1.0.0",
-  sensitive_domain_retrieval: false,
 }
 
 function wrapper({ children }: { children: React.ReactNode }) {
@@ -77,11 +76,11 @@ beforeEach(() => {
 })
 
 describe("PrivacyCategory — rendering", () => {
-  it("renders Private Mode, Retrieval Privacy, Data Egress and Data Protection sections", async () => {
+  it("renders Private Mode, Data Egress and Data Protection sections", async () => {
     vi.stubGlobal("fetch", mockApis())
     render(<PrivacyCategory {...defaultProps} />, { wrapper })
     expect(screen.getAllByText("Private Mode").length).toBeGreaterThanOrEqual(1)
-    expect(screen.getByText("Retrieval Privacy")).toBeInTheDocument()
+    expect(screen.queryByText("Retrieval Privacy")).not.toBeInTheDocument()
     expect(screen.getByText("Data Egress")).toBeInTheDocument()
     expect(screen.getAllByText("Data Protection").length).toBeGreaterThanOrEqual(1)
   })
@@ -135,30 +134,6 @@ describe("PrivacyCategory — rendering", () => {
   })
 })
 
-describe("PrivacyCategory — Retrieval Privacy toggle (Task 1.3c)", () => {
-  it("renders the sensitive-domain switch off when settings.sensitive_domain_retrieval is false", () => {
-    vi.stubGlobal("fetch", mockApis())
-    render(<PrivacyCategory {...defaultProps} />, { wrapper })
-    const toggle = screen.getByRole("switch", { name: /Include private domains \(iMessage\) in answers/i })
-    expect(toggle).toHaveAttribute("aria-checked", "false")
-  })
-
-  it("toggling calls patch with sensitive_domain_retrieval: true", async () => {
-    vi.stubGlobal("fetch", mockApis())
-    const user = userEvent.setup()
-    render(<PrivacyCategory {...defaultProps} />, { wrapper })
-    const toggle = screen.getByRole("switch", { name: /Include private domains \(iMessage\) in answers/i })
-    await user.click(toggle)
-    expect(mockPatch).toHaveBeenCalledWith({ sensitive_domain_retrieval: true })
-  })
-
-  it("renders the switch on when settings.sensitive_domain_retrieval is true", () => {
-    vi.stubGlobal("fetch", mockApis())
-    render(<PrivacyCategory {...defaultProps} settings={{ ...mockSettings, sensitive_domain_retrieval: true }} />, { wrapper })
-    const toggle = screen.getByRole("switch", { name: /Include private domains \(iMessage\) in answers/i })
-    expect(toggle).toHaveAttribute("aria-checked", "true")
-  })
-})
 
 describe("PrivacyCategory — accessibility", () => {
   it("is axe-clean", async () => {

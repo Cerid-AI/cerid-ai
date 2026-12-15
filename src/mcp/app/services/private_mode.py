@@ -26,8 +26,13 @@ L2 (KB bypass) and L3 (audit skip) are enforced at their own call sites
 ephemeral) is additionally backed by ``POST /settings/private-mode/session-wipe``,
 which forgets the closing tab's conversations through the forget engine.
 
-This module only reads the *global* private-mode key. The per-session
-override (``cerid:private_mode:session:<id>``) is out of scope — it
+Scope: in single-user mode the level is the one global key. In multi-user mode
+(``CERID_MULTI_USER=true``) each user has their own key
+(``cerid:private_mode:user:<user_id>``), resolved from the per-request user
+contextvar so the no-argument gates below read the caller's level; the global
+key stays as the operator's env-seeded floor. Work with no request context
+(background tasks, raw threads that do not copy the context) reads the global
+key. The per-session override (``cerid:private_mode:session:<id>``) is out of scope — it
 exists solely for the L4 session-wipe confirmation flow.
 """
 from __future__ import annotations
@@ -36,6 +41,7 @@ import logging
 from typing import Any
 
 from app.deps import get_redis
+from core.context.identity import get_user_id
 from core.utils.swallowed import log_swallowed_error
 
 logger = logging.getLogger("ai-companion.private_mode")
@@ -67,15 +73,77 @@ _INJECTION_MARKERS = (
 )
 
 
-# Last level successfully read from Redis. Consulted only when Redis is
-# unreachable — see get_private_mode_level.
+# Last level successfully read from Redis, per key. Consulted only when Redis is
+# unreachable — see get_private_mode_level. ``_last_known_level`` is the global
+# key's; ``_last_known_user_levels`` holds one entry per per-user key.
 _last_known_level: int = 0
+_last_known_user_levels: dict[str, int] = {}
+
+_USER_KEY_PREFIX = "cerid:private_mode:user:"
+_L4_SESSIONS_KEY = "cerid:private_mode:l4_sessions"
+
+
+def _scoped_user_id() -> str | None:
+    """The caller's user id when this request is scoped to one, else None.
+
+    ``user_id_var`` is set per request by ``TenantContextMiddleware`` from the
+    JWT's subject, and only in multi-user mode (``CERID_MULTI_USER=true``). It
+    is never read from a request body or header, so a caller cannot name
+    another user's level. ``None`` — single-user mode, an exempt path, or
+    background work started with no request context — selects the global key.
+    """
+    return get_user_id() or None
+
+
+def level_key() -> str:
+    """Redis key holding the private-mode level for the current caller."""
+    uid = _scoped_user_id()
+    return f"{_USER_KEY_PREFIX}{uid}" if uid else PRIVATE_MODE_KEY
+
+
+def l4_sessions_key() -> str:
+    """Redis key of the L4 session registry for the current caller."""
+    uid = _scoped_user_id()
+    return f"{_L4_SESSIONS_KEY}:{uid}" if uid else _L4_SESSIONS_KEY
+
+
+def _read_level(key: str) -> int:
+    """Read one level key, holding that key's last-known level on a Redis error."""
+    global _last_known_level
+    is_global = key == PRIVATE_MODE_KEY
+    try:
+        raw = get_redis().get(key)
+        resolved = int(raw) if raw is not None else 0
+    except Exception as exc:
+        log_swallowed_error("private_mode.get_level", exc)
+        held = _last_known_level if is_global else _last_known_user_levels.get(key, 0)
+        if held:
+            logger.warning(
+                "private-mode level unreadable (Redis error) — holding last "
+                "known level %d rather than failing open to 0",
+                held,
+            )
+        return held
+    if is_global:
+        _last_known_level = resolved
+    else:
+        _last_known_user_levels[key] = resolved
+    return resolved
 
 
 def get_private_mode_level() -> int:
-    """Return the current global private-mode level (0 = disabled).
+    """Return the current private-mode level for the caller (0 = disabled).
 
-    On a Redis error this returns the **last level successfully read**, not 0.
+    Scope: in multi-user mode a request carries a user id (contextvar), and the
+    level is the higher of that user's own key and the global key — the global
+    key is the operator's env-seeded floor (``seed_private_mode_from_env``) and
+    no user's toggle writes it, so one user's toggle never changes another's.
+    Everything with no user context (single-user mode, background work started
+    outside a request, direct calls) reads the global key alone: the server-wide
+    level fails safe to the operator's floor, never silently to 0.
+
+    On a Redis error this returns the **last level successfully read** for that
+    key, not 0.
 
     The previous behaviour failed open to 0, reasoning that "the client applies
     its own skip logic independently". That holds only for the browser: direct
@@ -91,22 +159,30 @@ def get_private_mode_level() -> int:
     behaves exactly as before. Only a cold start with Redis already down yields
     0 without ever having observed the real level, and that case is logged.
     """
-    global _last_known_level
-    try:
-        redis = get_redis()
-        level = redis.get(PRIVATE_MODE_KEY)
-        resolved = int(level) if level is not None else 0
-        _last_known_level = resolved
-        return resolved
-    except Exception as exc:
-        log_swallowed_error("private_mode.get_level", exc)
-        if _last_known_level:
-            logger.warning(
-                "private-mode level unreadable (Redis error) — holding last "
-                "known level %d rather than failing open to 0",
-                _last_known_level,
-            )
-        return _last_known_level
+    level = _read_level(PRIVATE_MODE_KEY)
+    uid = _scoped_user_id()
+    if uid:
+        level = max(level, _read_level(f"{_USER_KEY_PREFIX}{uid}"))
+    return level
+
+
+def operator_floor_above(own_level: int | None = None) -> int | None:
+    """The operator's floor when it is higher than ``own_level``, else None.
+
+    ``own_level`` defaults to the caller's own stored level.
+
+    Only a user-scoped request has a floor: with no user context the global key
+    *is* the caller's own level, so there is nothing above it. A caller whose own
+    level is below the floor is enforced at the floor (see
+    :func:`get_private_mode_level`), and the settings responses name it so a
+    toggle's reply matches what is enforced.
+    """
+    if not _scoped_user_id():
+        return None
+    if own_level is None:
+        own_level = _read_level(level_key())
+    floor = _read_level(PRIVATE_MODE_KEY)
+    return floor if floor > own_level else None
 
 
 def private_blocks(threshold: int) -> bool:
@@ -124,8 +200,9 @@ def saves_blocked() -> bool:
     ``app.routers.agents._verified_memory_fn``), and the verification-report
     twin stores (Redis ``hall:{cid}`` + Neo4j ``:VerificationReport``). Reading
     the level from trusted server state, a direct API/MCP/A2A caller gets the
-    same guarantee the web client applies locally. Fails open (L0) on any error,
-    like :func:`get_private_mode_level`.
+    same guarantee the web client applies locally. On a Redis error it holds the
+    last-known level, like :func:`get_private_mode_level`, rather than failing
+    open to L0.
     """
     return private_blocks(SKIP_SAVES_LEVEL)
 

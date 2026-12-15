@@ -4,7 +4,7 @@
 """Client for the stack's rspamd service. Unset CERID_RSPAMD_URL disables the scan.
 
 The scanner is the ``rspamd`` service in docker-compose.yml, on the stack
-network and without a host port. The client accepts that service name
+network. The scan port is not published. The client accepts that service name
 and loopback (a host-run process with its own scanner); any other host
 is ignored, so the scan never leaves the machine.
 

@@ -181,6 +181,30 @@ async def test_worker_drains_single_job():
     assert result.actual_tokens_in == 100
 
 
+async def test_a_jobs_model_calls_carry_its_job_id_as_request_id():
+    """The model server logs X-Request-ID; the job id names the processor job that sent it."""
+    from core.utils.tracing import tracing_headers
+
+    seen: list[str] = []
+
+    class _CallsModel(_StubJob):
+        job_type = "calls_model"
+
+        async def run(self, progress_cb) -> JobResult:
+            seen.append(tracing_headers("http://host.docker.internal:11434")["X-Request-ID"])
+            return await super().run(progress_cb)
+
+    record = _make_record(job_type="calls_model")
+    queue = _mock_queue(record)
+    worker = _make_worker(queue, {"calls_model": _CallsModel})
+
+    await worker.start()
+    await asyncio.sleep(0.05)
+    await worker.stop()
+
+    assert seen == [record.id]
+
+
 # ---------------------------------------------------------------------------
 # record_completion receives job_type + duration_s (Phase 0.4a)
 # ---------------------------------------------------------------------------

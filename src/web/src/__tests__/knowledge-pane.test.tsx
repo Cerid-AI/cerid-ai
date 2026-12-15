@@ -109,7 +109,7 @@ vi.mock("@/components/kb/knowledge-library-dialog", () => ({
   ),
 }))
 
-import { fetchAllArtifacts, fetchAllTags, queryKB, previewForgetItems, forgetSubjects } from "@/lib/api"
+import { fetchAllArtifacts, fetchAllTags, queryKB, uploadFile, previewForgetItems, forgetSubjects } from "@/lib/api"
 import { KnowledgePane } from "@/components/kb/knowledge-pane"
 
 const mockFetchAllArtifacts = fetchAllArtifacts as ReturnType<typeof vi.fn>
@@ -535,6 +535,43 @@ describe("KnowledgePane — F-05-01 pack-install filter broadening", () => {
     // (which lack the "gui" client_source tag) appear without manual action.
     await waitFor(() => {
       expect(sourceCombobox).toHaveTextContent(/all sources/i)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Pane upload refreshes every count an ingest can change
+// ---------------------------------------------------------------------------
+
+describe("KnowledgePane — upload invalidates knowledge counts", () => {
+  it("invalidates the artifacts, knowledge-stats and history queries after a single-file upload", async () => {
+    vi.mocked(uploadFile).mockResolvedValue({
+      status: "success",
+      filename: "fixture-a.md",
+      chunks: 2,
+      domain: "coding",
+      artifact_id: "art-1",
+    } as never)
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries")
+    render(
+      <QueryClientProvider client={queryClient}>
+        <KnowledgePane />
+      </QueryClientProvider>,
+    )
+
+    const fileInput = screen.getByLabelText("Upload files")
+    const file = new File(["# fixture"], "fixture-a.md", { type: "text/markdown" })
+    fireEvent.change(fileInput, { target: { files: [file] } })
+
+    await waitFor(() => expect(uploadFile).toHaveBeenCalled())
+    await waitFor(() => {
+      const keys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey)
+      expect(keys).toContainEqual(["knowledge-stats"])
+      expect(keys).toContainEqual(["artifacts"])
+      expect(keys).toContainEqual(["knowledge-stats-history"])
     })
   })
 })

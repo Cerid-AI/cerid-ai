@@ -1,16 +1,41 @@
 # Private Mode
 
-Private Mode is one global level, 0 to 4, stored in Redis
-(`cerid:private_mode:global`) and set with `POST /settings/private-mode`
-(`PrivateModeRequest.level`, `app/routers/settings.py`). Every server gate reads
-the level from Redis, never from the request, so a direct API, SDK or MCP caller
-gets the same guarantee the web client applies locally. Each level keeps what
-the level below withholds.
+Private Mode is a level, 0 to 4, stored in Redis and set with
+`POST /settings/private-mode` (`PrivateModeRequest.level`,
+`app/routers/settings.py`). Every server gate reads the level from Redis, never
+from the request, so a direct API, SDK or MCP caller gets the same guarantee the
+web client applies locally. Each level keeps what the level below withholds.
+
+**Scope.**
+
+- Single-user mode (`CERID_MULTI_USER=false`): one level for the whole server,
+  in `cerid:private_mode:global`. Everyone who reaches the server shares it.
+- Multi-user mode (`CERID_MULTI_USER=true`): each user has their own level, in
+  `cerid:private_mode:user:<user_id>` (the id is the signed-in token's subject,
+  never a request field), with their own L4 session registry. One user's toggle
+  does not change another's. The gates read the caller's level through the
+  per-request user contextvar, so they need no argument. A user's effective
+  level is the higher of their own and `cerid:private_mode:global`, which no
+  toggle writes in this mode: it is the operator's boot floor
+  (`CERID_PRIVATE_MODE`).
+- Work with no user context (a background task or a raw thread that does not copy
+  the request's context, a request on an unauthenticated path) reads the global
+  key: it fails safe to the operator's floor, not to 0. A task started with
+  `asyncio.create_task` or `asyncio.to_thread` from a request keeps the caller's
+  level.
 
 Available on every tier; every level.
 
 **No level blocks requests to the model provider: what you type still goes to
-the configured model. Use a local provider for that.**
+the configured model. Use a local provider for that.** The web client does not
+let that happen unannounced: with Private Mode on (any level), a cloud send asks
+first (a client-side notice naming the model and its provider) or is offered a
+local model when one is configured and reachable. Accepting a provider holds for
+that private session only; turning Private Mode off clears it. The same rule
+covers regenerate and correction re-sends, the model-switch conversation summary
+and a manual re-verify; automatic verification is skipped, with a visible note,
+until the answering model's provider has been accepted. The notice lives in the
+web client; a direct API or MCP caller is not asked.
 
 The table below is the contract. Its source is
 `src/web/src/lib/private-mode-levels.json`, which the settings page, the
@@ -69,5 +94,5 @@ are tracked for a ruling, not fixed by the contract.
 - Thumbs-rating feedback (`POST /ingest/feedback` from the message bubble),
   `POST /agent/hallucination/feedback` and `/agent/memory/archive` are not
   gated at any level.
-- iMessage visibility does not depend on the level; it is the separate
-  `SENSITIVE_DOMAIN_RETRIEVAL_ENABLED` toggle (`docs/PRO_MESSAGES.md`).
+- iMessage visibility does not depend on the level: messages are ordinary
+  content with their key-PII spans masked at ingest (`docs/PRO_MESSAGES.md`).

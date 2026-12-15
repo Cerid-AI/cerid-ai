@@ -39,49 +39,63 @@ cd "$(dirname "$0")/.."
 PY="${PYTHON:-.venv/bin/python}"
 { [ -x "$PY" ] && "$PY" -c 1 >/dev/null 2>&1; } || PY="python3"
 PYTHON_IMAGE="python:3.12-slim"
-PIP_AUDIT_VERSION="2.10.0"
+PIP_AUDIT_VERSION="2.10.1"
 
 # CVE-2026-45829      Pre-auth code injection in chromadb via trust_remote_code=true. Never set
-#                     anywhere (grep-verified 2026-12-12); Chroma binds loopback. Re-eval 2027-03-10.
-#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-f4j7-r4q5-qw2c /
-#                     PYSEC-2026-311, affected 1.0.0 through 1.5.9), no fixed release; 1.5.9 is still the
-#                     newest chromadb on PyPI.
-# CVE-2026-45830      Chroma performs no authorization validation, so ANY authenticated user can. Re-eval 2027-03-10.
-#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-2wm9-hf6c-p5cr /
-#                     PYSEC-2026-3813, affected 0.4.17 through 1.5.9), no fixed release; 1.5.9 is still the
-#                     newest chromadb on PyPI. Reach is bounded by the same facts as the
-#                     tenancy entry below: no CHROMA_SERVER_AUTHN_*/AUTHZ_* is set anywhere
-#                     (grep-verified 2026-12-12), so no authenticated principal exists, and Chroma
-#                     publishes on 127.0.0.1 only in both compose files. RESIDUAL, accepted: live if Chroma authn/authz is ever enabled.
+#                     anywhere (grep-verified); Chroma binds loopback. Re-eval 2027-03-02 (OSV still reports it on 1.5.9, no fixed version, checked 2026-12-02).
+# CVE-2026-45830      Chroma performs no authorization validation, so ANY authenticated user can. Re-eval 2027-03-02.
 # CVE-2026-45831      read/write/delete another tenant's collections; and SimpleRBACAuthorizationProvider
 #                     checks that a permission is held but never which tenant/database/collection it
 #                     applies to. Both presuppose a deployment with Chroma authn/authz turned on.
 #                     Ours has none: no CHROMA_SERVER_AUTHN_*/AUTHZ_* is set anywhere
-#                     (grep-verified 2026-12-12), so no authenticated principal exists to escalate, and the
+#                     (grep-verified), so no authenticated principal exists to escalate, and the
 #                     server publishes on 127.0.0.1 only in both compose files with no gateway or
 #                     tunnel route to it. Cerid's own tenant isolation does not go through Chroma's
 #                     tenant primitives either — core/context/identity.py fuses tenant_id into the
 #                     `where` clause at the application layer — so neither CVE governs it.
 #                     RESIDUAL, accepted: if Chroma authn is ever enabled, or its native
 #                     tenants/databases are ever adopted, both become live and this entry must be
-#                     re-justified before that ships. Re-evaluated 2026-12-12: still firing on chromadb
-#                     1.5.9 (GHSA-xph7-9rjv-w5fr / PYSEC-2026-3815, affected 0.5.0 through 1.5.9), no fixed
-#                     release; 1.5.9 is still the newest chromadb on PyPI. Re-eval 2027-03-10 (chromadb
-#                     release cadence, with CVE-2026-45829).
+#                     re-justified before that ships. No fixed version exists — 1.5.9 is still the
+#                     newest release on PyPI (checked 2026-12-02; OSV lists no fixed version for
+#                     any of the four). No CHROMA_SERVER_AUTHN/AUTHZ is set, and compose publishes
+#                     127.0.0.1:8001 only.
+#                                                                      Re-eval 2027-03-02 (chromadb release cadence, with CVE-2026-45829).
 # CVE-2026-45833      Post-auth code injection in chromadb via a malicious model repository with
 #                     trust_remote_code=true on collection update. Same mechanism as CVE-2026-45829
 #                     above and the same basis: trust_remote_code is never set anywhere
-#                     (grep-verified 2026-12-12), and the UPDATE_COLLECTION permission it requires only
-#                     exists under an authz provider we do not configure. Re-eval 2027-03-10.
-#                     Re-evaluated 2026-12-12: still firing on chromadb 1.5.9 (GHSA-36p7-vc44-83pf /
-#                     PYSEC-2026-3814, affected 0.4.17 through 1.5.9), no fixed release; OSV re-modified it
-#                     2026-12-08 without adding a fix. RESIDUAL, accepted: live if trust_remote_code is ever
-#                     set, or if Chroma authz is ever enabled, before this entry is re-justified.
+#                     (grep-verified), and the UPDATE_COLLECTION permission it requires only exists
+#                     under an authz provider we do not configure.     Re-eval 2027-03-02 (OSV still reports it on 1.5.9, no fixed version, checked 2026-12-02).
+# PYSEC-2026-4404     orjson.dumps() heap overflow on a string followed by a number. REACHABLE:
+#                     chromadb's HTTP client (api/fastapi.py, async_fastapi.py) dumps every Chroma
+#                     request, documents and metadata included, so a crafted document could corrupt
+#                     the MCP process's heap. Accepted only because no fixed release exists (3.13.0
+#                     is affected; Trail of Bits 2026-12-10) and a red gate does not change what the
+#                     running server is exposed to. Upgrade orjson in the lock the day a fixed
+#                     release ships, then delete this entry.          Re-eval 2027-01-12 (checked 2026-12-12).
+# PYSEC-2026-4406     orjson.dumps() heap overflow when closing nested arrays. REACHABLE the same
+#                     way: every Chroma write dumps its embeddings, which are nested arrays. Same
+#                     basis and same upgrade as PYSEC-2026-4404.      Re-eval 2027-01-12 (checked 2026-12-12).
+# PYSEC-2026-4403     orjson.loads() key-hash collision swaps one object key for another, cached
+#                     process-wide. REACHABLE in chromadb's response parsing here and in the Chroma
+#                     server's request parsing, where a colliding key stored earlier could swap a
+#                     where-clause key (domain, tenant_id). Bounded because outside content cannot
+#                     choose a key: frontmatter contributes only named fields (title, tags, created,
+#                     updated, aliases) and arbitrary metadata keys come only from an authenticated
+#                     estate client's own code. RESIDUAL: a compromised estate client could. Upgrade
+#                     with PYSEC-2026-4404.                           Re-eval 2027-01-12 (checked 2026-12-12).
+# PYSEC-2026-4405     orjson.loads() on a released memoryview. Not reachable: chromadb passes str,
+#                     Cerid never imports orjson, and langsmith and langgraph-sdk (the other two
+#                     dependents) are not imported by the app (langgraph core does not use orjson).
+#                     Upgrade with PYSEC-2026-4404.                   Re-eval 2027-01-12 (checked 2026-12-12).
 IGNORES=(
   CVE-2026-45829
   CVE-2026-45830
   CVE-2026-45831
   CVE-2026-45833
+  PYSEC-2026-4403
+  PYSEC-2026-4404
+  PYSEC-2026-4405
+  PYSEC-2026-4406
 )
 
 IGNORE_ARGS=""

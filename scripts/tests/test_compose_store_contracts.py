@@ -71,6 +71,44 @@ def test_neo4j_store_is_mounted_read_only_for_measurement() -> None:
     assert read_only
 
 
+# Telemetry reads this directory for the live Neo4j only. Compose merges
+# service.volumes by container target, so an overlay that names /logs
+# replaces the live bind. Sandbox and CI must name a different source or
+# they append to the same neo4j.log and debug.log as the live service.
+NEO4J_FILE_LOGS = "${HOME}/Library/Logs/cerid-neo4j"
+
+LIVE_NEO4J_COMPOSE = (
+    "docker-compose.yml",
+    "stacks/infrastructure/docker-compose.yml",
+)
+OVERLAY_NEO4J_COMPOSE = (
+    "docker-compose.sandbox.yml",
+    "docker-compose.public-sandbox.yml",
+    "docker-compose.ci.yml",
+)
+
+
+def _neo4j_logs_mount(relative: str) -> tuple[str, bool]:
+    document = yaml.safe_load((REPO / relative).read_text()) or {}
+    mounts = _mounts(document["services"]["neo4j"])
+    assert "/logs" in mounts, f"{relative} neo4j does not mount /logs"
+    return mounts["/logs"]
+
+
+def test_live_neo4j_file_logs_use_the_estate_folder_and_overlays_do_not() -> None:
+    for relative in LIVE_NEO4J_COMPOSE:
+        source, read_only = _neo4j_logs_mount(relative)
+        assert source == NEO4J_FILE_LOGS, f"{relative} mounts /logs from {source!r}"
+        assert not read_only, f"{relative} mounts Neo4j file logs read-only"
+    for relative in OVERLAY_NEO4J_COMPOSE:
+        if not (REPO / relative).exists():
+            continue  # The sandbox overlays are internal-only; the public tree carries the CI overlay alone.
+        source, _read_only = _neo4j_logs_mount(relative)
+        assert source != NEO4J_FILE_LOGS, (
+            f"{relative} mounts /logs from the live folder {source!r}"
+        )
+
+
 def test_neo4j_transaction_log_retention_is_bounded_and_identical_in_both_stacks() -> None:
     """Neo4j's default keeps 2 days or 2G of transaction logs per database;
     the live host carried 2.5 GB of logs against a 461 MB store. Both compose

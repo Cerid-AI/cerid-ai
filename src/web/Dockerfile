@@ -26,6 +26,16 @@ RUN sed -i 's|<head>|<head><script src="/env-config.js"></script>|' /usr/share/n
 RUN chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d \
     /usr/share/nginx/html \
     && touch /var/run/nginx.pid && chown nginx:nginx /var/run/nginx.pid
+# Optional pin. Compose passes ${VITE_APP_VERSION:-}, so an unset host leaves
+# this empty and the entrypoint reads pyproject.toml at start. A non-empty
+# build arg is baked for `docker run` without that mount; a runtime value
+# still wins over it (see resolve_app_version in docker-entrypoint.sh).
+ARG VITE_APP_VERSION=""
+ENV VITE_APP_VERSION=${VITE_APP_VERSION}
+RUN mkdir -p /etc/cerid \
+    && if [ -n "$VITE_APP_VERSION" ]; then printf '%s\n' "$VITE_APP_VERSION" > /etc/cerid/release-version; fi \
+    && chmod 755 /etc/cerid \
+    && if [ -f /etc/cerid/release-version ]; then chmod 644 /etc/cerid/release-version; fi
 EXPOSE 80
 USER nginx
 ENTRYPOINT ["/docker-entrypoint.sh"]

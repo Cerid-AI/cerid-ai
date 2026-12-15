@@ -38,6 +38,7 @@ import {
   listSourceKinds,
   type SourceRecord,
 } from "@/lib/api/sources"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import {
   migrateNotionExport,
   fetchMigrationStatus,
@@ -174,7 +175,7 @@ function SourceAddWizardInner({
       setCreated(rec)
       setStep("result")
       queryClient.invalidateQueries({ queryKey: ["sources"] })
-      queryClient.invalidateQueries({ queryKey: ["knowledge-stats"] })
+      invalidateKnowledgeCounts(queryClient)
       onCreated?.(rec)
     },
   })
@@ -543,7 +544,7 @@ function NotionMigrationStep({
         if (s.status === "completed") {
           if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
           queryClient.invalidateQueries({ queryKey: ["sources"] })
-          queryClient.invalidateQueries({ queryKey: ["knowledge-stats"] })
+          invalidateKnowledgeCounts(queryClient)
         }
       } catch (e) {
         setPollError(e instanceof Error ? e.message : "Status check failed")

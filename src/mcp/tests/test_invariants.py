@@ -4,7 +4,7 @@
 """Task 14: startup invariants provide observable health beyond `connected`."""
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 def _mk_collection(name: str, count: int = 0) -> MagicMock:
@@ -31,9 +31,24 @@ def _mk_neo4j(orphans: int = 0) -> MagicMock:
     return neo4j
 
 
+def _mk_neo4j_with_sources(sources: list[dict], orphans: int = 0) -> MagicMock:
+    """Orphan probe reads ``.single()``; the empty-collection probe reads
+    ``.data()``. Both live on the same mocked result and must not collide."""
+    neo4j = _mk_neo4j(orphans=orphans)
+    neo4j.session().__enter__().run.return_value.data.return_value = sources
+    return neo4j
+
+
 def test_invariants_flag_empty_collections():
-    """Collections with zero items are reported so dashboards can surface
-    the 10-empty-collection problem from the audit."""
+    """Empty built-in collections are a gap only when something should fill them.
+
+    A connected source (or an entitled writer) keeps the collection in
+    ``collections_empty``. A taxonomy domain with neither does not. Custom
+    collections stay on ``custom_collections``.
+    """
+    import json
+
+    import config
     from app.startup.invariants import run_invariants
 
     # NOTE: the custom-collection exemplar must be a name that can NEVER become
@@ -41,27 +56,83 @@ def test_invariants_flag_empty_collections():
     # IS a built-in domain in internal builds once the internal bootstrap has
     # extended the taxonomy — which made this test order-dependent on whether
     # an earlier test in the session refreshed config.DOMAINS.
+    finance = config.collection_name("finance")
+    inbox = config.collection_name("inbox")
+    meetings = config.collection_name("meetings")
+    coding = config.collection_name("coding")
+    general = config.collection_name("general")
     chroma = _mk_chroma([
-        {"name": "domain_general", "count": 50},
+        {"name": general, "count": 50},
         {"name": "domain_clientzz", "count": 0},
-        {"name": "domain_finance", "count": 0},
+        {"name": finance, "count": 0},
+        {"name": inbox, "count": 0},
+        {"name": meetings, "count": 0},
+        {"name": coding, "count": 0},
     ])
     redis = MagicMock()
-    neo4j = _mk_neo4j(orphans=0)
+    # finance is expected because a connected source names it (config JSON,
+    # the shape create_source actually stores). coding is named only by a
+    # paused source, so it is not expected. inbox/meetings are expected
+    # because their writer features are entitled.
+    neo4j = _mk_neo4j_with_sources([
+        {
+            "domain": None,
+            "config": json.dumps({"domain": "finance"}),
+            "status": "connected",
+        },
+        {
+            "domain": "coding",
+            "config": "{}",
+            "status": "paused",
+        },
+    ])
 
-    snap = run_invariants(chroma, redis, neo4j)
+    def _entitled(name: str) -> bool:
+        return name in {"inbox_triage", "meeting_diarization"}
+
+    with patch("config.features.is_feature_enabled", side_effect=_entitled):
+        snap = run_invariants(chroma, redis, neo4j)
+
     assert "collections_empty" in snap
-    # Built-in surface with no data — the real "empty" signal operators act on.
-    assert "domain_finance" in snap["collections_empty"]
-    assert "domain_general" not in snap["collections_empty"]
+    assert finance in snap["collections_empty"]
+    assert inbox in snap["collections_empty"]
+    assert meetings in snap["collections_empty"]
+    assert coding not in snap["collections_empty"]
+    assert general not in snap["collections_empty"]
     # A custom/client collection (not a built-in domain) must NOT pollute the
     # built-in empty signal even when empty (a freshly-created client domain is
     # normal); it's surfaced separately so operators see client activity. (P5)
     assert "domain_clientzz" not in snap["collections_empty"]
     assert "custom_collections" in snap
     assert "domain_clientzz" in snap["custom_collections"]
-    assert "domain_finance" not in snap["custom_collections"]
-    assert "domain_general" not in snap["custom_collections"]
+    assert finance not in snap["custom_collections"]
+    assert general not in snap["custom_collections"]
+    assert inbox not in snap["custom_collections"]
+
+
+def test_collections_empty_omits_domains_with_no_source_or_feature():
+    """Inbox and meetings drop off the list when nothing is entitled to fill them.
+
+    The feature flag is the expectation, not the collection's mere existence.
+    """
+    import config
+    from app.startup.invariants import run_invariants
+
+    inbox = config.collection_name("inbox")
+    meetings = config.collection_name("meetings")
+    chroma = _mk_chroma([
+        {"name": inbox, "count": 0},
+        {"name": meetings, "count": 0},
+    ])
+    neo4j = _mk_neo4j_with_sources([])
+
+    with patch("config.features.is_feature_enabled", return_value=False):
+        snap = run_invariants(chroma, MagicMock(), neo4j)
+
+    assert inbox not in snap["collections_empty"]
+    assert meetings not in snap["collections_empty"]
+    assert inbox not in snap["custom_collections"]
+    assert meetings not in snap["custom_collections"]
 
 
 def test_invariants_surface_verification_orphans():
@@ -154,10 +225,10 @@ def _mk_neo4j_fact_orphans(count: int) -> MagicMock:
 
 
 def test_probe_fact_orphans_zero_when_no_facts() -> None:
-    """No writer exists yet (m0006 is schema-only) — an empty graph (no
-    :Fact nodes at all) must report 0, not an error. The Cypher's own
-    MATCH-on-absent-label semantics guarantee this; the probe adds no
-    special-casing."""
+    """An empty graph (no :Fact nodes at all) must report 0, not an error.
+    The Phase C writer exists; a non-zero count is a warning, not a hard
+    failure. The Cypher's MATCH-on-absent-label semantics guarantee the
+    zero; the probe adds no special-casing."""
     from app.startup.invariants import _probe_fact_orphans
 
     neo4j = _mk_neo4j_fact_orphans(0)

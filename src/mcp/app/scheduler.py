@@ -5,17 +5,20 @@
 Scheduled Maintenance Engine.
 
 Runs background tasks on configurable schedules using APScheduler.
-Execution results are logged to Redis for monitoring.
+Each run writes one ``job.finished`` record through the vendored kit's
+``job()``. The Redis list remains the UI cache for ``/scheduler/log``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,10 +30,12 @@ if TYPE_CHECKING:
 
 import config
 from app.deps import get_chroma, get_neo4j, get_redis
+from core.telemetry_kit.estate_telemetry import job
 from core.utils.cache import log_event
 from core.utils.loop_local import LoopLocal
 from core.utils.swallowed import log_swallowed_error
 from core.utils.time import utcnow_iso
+from core.utils.tracing import background_request_id
 
 logger = logging.getLogger("ai-companion.scheduler")
 
@@ -40,9 +45,82 @@ _scheduler: AsyncIOScheduler | None = None
 # Each callable receives the scheduler instance and may add jobs before start.
 _post_setup_hooks: list = []
 
+# Statuses a job body already reports through ``_log_execution``. The kit
+# record uses ok / failed / skipped. ``healthy`` is the health check's ok.
+_RECORD_OK = frozenset({"ok", "success", "enqueued", "healthy"})
+_RECORD_SKIP = frozenset({"skipped"})
+
+# The JobRun yielded by the wrapper around the job that is running now.
+# ``_log_execution`` copies a swallowed failure onto it so a normal return
+# after an internal error is still ``failed``.
+_active_job: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "cerid_active_job_run", default=None,
+)
+
+
+def _track_scheduled(name: str, func: Any) -> Any:
+    """Wrap ``func`` so every exit writes one ``job.finished`` through ``job()``.
+
+    The wrapper looks up ``impl`` on each call. Tests replace it to exercise
+    the boundary without the job body. A raised exception is ``failed`` and
+    is re-raised. A body that returns after ``_log_execution`` has the
+    outcome that call recorded.
+    """
+    if getattr(func, "tracked_job", None) == name:
+        return func
+
+    async def tracked(*args: Any, **kwargs: Any) -> Any:
+        with background_request_id(), job(name) as run:
+            token = _active_job.set(run)
+            try:
+                result = tracked.impl(*args, **kwargs)  # type: ignore[attr-defined]
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            finally:
+                _active_job.reset(token)
+
+    tracked.impl = func  # type: ignore[attr-defined]
+    tracked.tracked_job = name  # type: ignore[attr-defined]
+    tracked.__name__ = getattr(func, "__name__", "scheduled_job")
+    tracked.__qualname__ = getattr(func, "__qualname__", tracked.__name__)
+    return tracked
+
+
+def _install_job_tracking(scheduler: AsyncIOScheduler) -> None:
+    """Wrap every callable registered on this scheduler, including later adds."""
+    original = scheduler.add_job
+
+    def add_job(func: Any, trigger: Any = None, *args: Any, **kwargs: Any) -> Any:
+        raw_id = kwargs.get("id")
+        job_id = raw_id if isinstance(raw_id, str) and raw_id else str(getattr(func, "__name__", "job"))
+        return original(_track_scheduled(job_id, func), trigger, *args, **kwargs)
+
+    scheduler.add_job = add_job  # type: ignore[method-assign]
+
+
+def _note_job_outcome(status: str, detail: str) -> None:
+    """Copy the body's reported status onto the open ``job.finished`` run."""
+    run = _active_job.get()
+    if run is None:
+        return
+    if status in _RECORD_OK:
+        run.outcome = "ok"
+        run.reason = None
+        return
+    if status in _RECORD_SKIP:
+        run.skip(detail or status)
+        return
+    run.fail(detail or status)
+
 
 def _log_execution(job_name: str, status: str, duration: float, detail: str = "") -> None:
-    """Log a scheduled job execution to Redis."""
+    """Append one row to the scheduler Redis list, the UI cache.
+
+    The record is the ``job.finished`` line the wrapper writes. This list
+    stays so ``/scheduler/log`` can keep reading it.
+    """
+    _note_job_outcome(status, detail)
     try:
         redis = get_redis()
         log_event(
@@ -922,24 +1000,65 @@ async def _run_ingest_recovery() -> None:
         logger.error("ingest_recovery scheduled job failed: %s", e)
 
 
+def _classify_contradiction_row(
+    row: Any, human_edit_cutoff_iso: str, max_failures: int,
+) -> str | None:
+    """Terminal outcome for one unresolved-contradiction entity, or None to refresh.
+
+    Returns the stored needs-human reason when a refresh cannot or must not
+    resolve it: a junk name (the enqueue gate would drop it silently), a
+    human-edited summary inside its protection window, a refresh that already
+    ran after the finding and wrote nothing, or one that keeps failing.
+    """
+    from app.processor.subscribers.wiki_refresh import is_junk_name_for_enqueue  # noqa: PLC0415
+
+    name = row.get("name") or ""
+    if name and is_junk_name_for_enqueue(str(name)):
+        return "junk_entity_name"
+    if (
+        row.get("edited_by") == "user"
+        and (row.get("summary_updated_at") or "") >= human_edit_cutoff_iso
+    ):
+        return "human_edit_protected"
+    if int(row.get("failures") or 0) >= max_failures:
+        return "refresh_failed"
+    attempted_at = row.get("attempted_at")
+    latest = row.get("latest_finding_at") or ""
+    attempt_reason = row.get("attempt_reason")
+    # A stamp with no stored reason explains nothing: parking on it yields the
+    # useless "refresh_skipped:unknown". Force a refresh instead, so the next
+    # run resolves it or parks it with a concrete reason.
+    if attempted_at and attempted_at >= latest and attempt_reason:
+        return f"refresh_skipped:{attempt_reason}"
+    return None
+
+
 async def _run_wiki_drift_lint() -> None:
-    """Phase K2.4 — weekly lint sweep for wiki drift + open contradictions.
+    """Phase K2.4 — daily wiki contradiction resolver + summary backfill.
 
-    Two checks, both surfaced as enqueued refreshes:
+    Two passes, both surfaced as enqueued refreshes:
 
-    1. **Unresolved contradictions** — entities with at least one
-       :ContradictionFinding edge but a stale or missing summary. Force
-       a refresh so the page reflects the disagreement.
-    2. **Coverage gaps** — entities with mention_count above the lint
-       threshold (default 10) but no summary at all. Their on-ingest
-       refresh may have been debounced out or never fired.
+    1. **Unresolved contradictions** — entities where a
+       :ContradictionFinding is newer than the summary (the SAME predicate
+       /health counts, ``UNRESOLVED_CONTRADICTION_PREDICATE``). Each gets a
+       terminal outcome: a forced sweep-origin refresh that regenerates the
+       summary, or — when a refresh cannot or must not resolve it — a stored
+       ``wiki_needs_human_reason`` that /health reports separately.
+    2. **Summary backfill** — every ACTIVE entity (mention_count >=
+       ``WIKI_ACTIVE_MIN_MENTIONS``, the threshold /health uses) with no
+       summary, bounded by ``WIKI_BACKFILL_LIMIT`` per run.
 
-    Cheap: bounded by WIKI_DRIFT_LINT_LIMIT (default 50) per run; the
-    most-active entities win the slot.
+    Contradictions are bounded by WIKI_DRIFT_LINT_LIMIT (default 50) per run.
     """
     import os
     start = time.time()
     try:
+        from app.db.neo4j.wiki import (  # noqa: PLC0415
+            NEEDS_HUMAN_PREDICATE,
+            UNRESOLVED_CONTRADICTION_PREDICATE,
+            mark_needs_human,
+            summary_gap_breakdown,
+        )
         from app.deps import get_neo4j  # noqa: PLC0415
         from app.processor.subscribers.wiki_refresh import (  # noqa: PLC0415
             HUMAN_EDIT_PROTECT_WINDOW_S,
@@ -947,38 +1066,60 @@ async def _run_wiki_drift_lint() -> None:
         )
 
         limit = int(os.environ.get("WIKI_DRIFT_LINT_LIMIT", "50"))
-        threshold = int(os.environ.get("WIKI_DRIFT_LINT_MIN_MENTIONS", "10"))
+        backfill_limit = config.WIKI_BACKFILL_LIMIT
+        threshold = int(config.WIKI_ACTIVE_MIN_MENTIONS)
+        max_failures = config.WIKI_REFRESH_MAX_FAILURES
+        backoff_days = int(os.environ.get("WIKI_REFRESH_SKIP_BACKOFF_DAYS", "7"))
         driver = get_neo4j()
         if driver is None:
             _log_execution("wiki_drift_lint", "skipped", time.time() - start, "neo4j unavailable")
             logger.warning("wiki_drift_lint: Neo4j unavailable, skipping")
             return
 
-        def _scan() -> dict[str, list[str]]:
+        now_utc = datetime.now(tz=timezone.utc)
+        human_edit_cutoff = (
+            now_utc - timedelta(seconds=HUMAN_EDIT_PROTECT_WINDOW_S)
+        ).isoformat()
+
+        def _scan() -> dict[str, Any]:
             with driver.session() as session:
-                # Unresolved contradictions on entities with stale summaries
+                # Findings newer than the entity's summary, minus the ones
+                # already parked for a human after that finding.
                 contra_rows = session.run(
-                    """
-                    MATCH (e:Entity)-[:HAS_CONTRADICTION]->(:ContradictionFinding)
-                    WHERE e.summary IS NULL
-                       OR e.summary_updated_at IS NULL
-                       OR e.summary_updated_at < $cutoff
-                    RETURN DISTINCT e.canonical_id AS slug
+                    f"""
+                    MATCH (e:Entity)-[:HAS_CONTRADICTION]->(f:ContradictionFinding)
+                    WHERE {UNRESOLVED_CONTRADICTION_PREDICATE}
+                      AND NOT {NEEDS_HUMAN_PREDICATE}
+                    RETURN e.canonical_id AS slug,
+                           e.name AS name,
+                           e.summary_edited_by AS edited_by,
+                           e.summary_updated_at AS summary_updated_at,
+                           e.summary_attempted_at AS attempted_at,
+                           e.summary_attempt_reason AS attempt_reason,
+                           coalesce(e.summary_failures, 0) AS failures,
+                           max(f.detected_at) AS latest_finding_at
+                    ORDER BY latest_finding_at DESC
                     LIMIT $lim
                     """,
-                    cutoff=(datetime.now(tz=timezone.utc) - timedelta(hours=24)).isoformat(),
                     lim=limit,
                 )
-                contradiction_slugs = [r["slug"] for r in contra_rows if r["slug"]]
+                contradiction_slugs: list[str] = []
+                needs_human: list[tuple[str, str]] = []
+                for r in contra_rows:
+                    if not r.get("slug"):
+                        continue
+                    reason = _classify_contradiction_row(r, human_edit_cutoff, max_failures)
+                    if reason:
+                        needs_human.append((r["slug"], reason))
+                    else:
+                        contradiction_slugs.append(r["slug"])
 
-                # Coverage gaps: high mention, no summary.
-                # Respect human-edit protection: skip entities whose
-                # summary was last written by a user within the window.
-                # (Contradiction slugs bypass this via force=True.)
-                human_edit_cutoff = (
-                    datetime.now(tz=timezone.utc)
-                    - timedelta(seconds=HUMAN_EDIT_PROTECT_WINDOW_S)
-                ).isoformat()
+                # Summary backfill: every ACTIVE entity (the threshold
+                # /health uses) with no summary. Skips human-edit-protected
+                # entities, entities with no artifact to summarise from, and
+                # entities whose last attempt skipped inside the backoff
+                # window — otherwise the same unsummarisable entities would
+                # hold every run's budget (see mark_summary_attempt).
                 gap_rows = session.run(
                     """
                     MATCH (e:Entity)
@@ -988,30 +1129,64 @@ async def _run_wiki_drift_lint() -> None:
                         e.summary_edited_by = 'user'
                         AND e.summary_updated_at >= $human_edit_cutoff
                       )
+                      AND exists((:Artifact)-[:MENTIONS]->(e))
+                      AND (e.summary_attempted_at IS NULL
+                           OR e.summary_attempted_at < $attempt_cutoff)
                     RETURN e.canonical_id AS slug
                     ORDER BY e.mention_count DESC
                     LIMIT $lim
                     """,
                     threshold=threshold,
                     human_edit_cutoff=human_edit_cutoff,
-                    lim=limit,
+                    attempt_cutoff=(now_utc - timedelta(days=backoff_days)).isoformat(),
+                    lim=backfill_limit,
                 )
                 gap_slugs = [r["slug"] for r in gap_rows if r["slug"]]
+                try:
+                    breakdown = summary_gap_breakdown(
+                        session, threshold,
+                        (now_utc - timedelta(days=backoff_days)).isoformat(),
+                    )
+                except Exception as exc:  # noqa: BLE001 — reporting only
+                    log_swallowed_error("app.scheduler.wiki_drift_lint.breakdown", exc)
+                    breakdown = None
 
-            return {"contradiction": contradiction_slugs, "gap": gap_slugs}
+            return {
+                "contradiction": contradiction_slugs,
+                "gap": gap_slugs,
+                "breakdown": breakdown,
+                "needs_human": needs_human,
+            }
 
         buckets = await asyncio.to_thread(_scan)
         forced = 0
         debounced = 0
         enqueue_failed = 0
+        needs_human_marked = 0
+        marked_at = datetime.now(tz=timezone.utc).isoformat()
+        for slug, reason in buckets["needs_human"]:
+            # Terminal outcome: stored reason, reported by /health separately.
+            try:
+                await asyncio.to_thread(mark_needs_human, driver, slug, reason, marked_at)
+                needs_human_marked += 1
+            except Exception as exc:  # noqa: BLE001 — one bad slug must not abort the batch
+                enqueue_failed += 1
+                log_swallowed_error(
+                    "app.scheduler.wiki_drift_lint.mark_needs_human",
+                    exc,
+                    context={"slug": slug, "reason": reason},
+                )
         for slug in buckets["contradiction"]:
             # Contradictions bypass debounce — fresh summary now.
+            # origin="sweep": this IS the catch-up path, so it must not
+            # defer to interactive demand or the live rolling-hour cap
+            # (a deferral leaves the finding open until the next sweep).
             # WB-44: enqueue_refresh now raises on a genuine Redis failure
             # instead of swallowing it — catch per-slug so one bad slug
             # doesn't abort the rest of this batch, but count it so the
             # run's own status reflects it instead of reporting success.
             try:
-                if enqueue_refresh(slug, force=True):
+                if enqueue_refresh(slug, force=True, origin="sweep"):
                     forced += 1
             except Exception as exc:  # noqa: BLE001 — one bad slug must not abort the batch
                 enqueue_failed += 1
@@ -1022,7 +1197,7 @@ async def _run_wiki_drift_lint() -> None:
                 )
         for slug in buckets["gap"]:
             try:
-                if enqueue_refresh(slug, force=False):
+                if enqueue_refresh(slug, force=False, origin="sweep"):
                     debounced += 1
             except Exception as exc:  # noqa: BLE001 — one bad slug must not abort the batch
                 enqueue_failed += 1
@@ -1035,8 +1210,17 @@ async def _run_wiki_drift_lint() -> None:
         duration = time.time() - start
         detail = (
             f"contradictions={len(buckets['contradiction'])} forced={forced} "
-            f"gaps={len(buckets['gap'])} enqueued={debounced} failed={enqueue_failed}"
+            f"needs_human={needs_human_marked} "
+            f"backfill picked={len(buckets['gap'])} enqueued={debounced} "
+            f"failed={enqueue_failed} gaps={len(buckets['gap'])}"
         )
+        bd = buckets.get("breakdown")
+        if bd:
+            by_reason = ",".join(f"{k}:{v}" for k, v in sorted(bd["backoff_by_reason"].items()))
+            detail += (
+                f" no_source={bd['no_source']} backoff={bd['backoff']}"
+                f"[{by_reason}] eligible={bd['eligible']}"
+            )
         if enqueue_failed:
             _log_execution("wiki_drift_lint", "error", duration, detail)
             logger.error("wiki_drift_lint: %s in %.1fs", detail, duration)
@@ -1919,6 +2103,11 @@ async def _run_webhook_drain() -> None:
     via _webhook_drain_semaphore) → on failure move to
     cerid:webhook_deadletter:{source_id} so one poison entry can't loop forever
     or stall the source. Bounded per run. Gated via SCHEDULE_WEBHOOK_DRAIN.
+
+    A Source that is gone (driver up, ``get_source`` returns None) is not
+    ingested: the inbox key is deleted. There is no silent ``general``
+    fallback for a missing node. If the driver is unavailable or the lookup
+    raises, the list is left in place — an outage must not drop payloads.
     """
     start = time.time()
     try:
@@ -1927,32 +2116,53 @@ async def _run_webhook_drain() -> None:
             _log_execution("webhook_drain", "skipped", time.time() - start, "redis unavailable")
             return
         driver = get_neo4j()
+        if driver is None:
+            # Can't tell a deleted source from an outage. Leave every inbox.
+            _log_execution("webhook_drain", "skipped", time.time() - start, "neo4j unavailable")
+            return
         max_per_run = int(getattr(config, "WEBHOOK_DRAIN_MAX_PER_RUN", 200))
         keys = [
             k.decode() if isinstance(k, bytes) else k
             for k in rc.scan_iter(match="cerid:webhook_inbox:*", count=100)
         ]
         drained = 0  # AF-019: drained is the GLOBAL per-run bound
+        dropped_missing = 0
         pending: list[asyncio.Task[tuple[int, int, str | None]]] = []
         pending_source_ids: list[str] = []
         for key in keys:
             if drained >= max_per_run:  # AF-019: cap across ALL matched keys, not per-key
                 break
             source_id = key.rsplit(":", 1)[-1]
-            # Resolve the source's domain once per key (default general).
-            domain = "general"
-            if driver is not None:
+            # Confirm the Source before any LPOP. create_source never sets a
+            # top-level s.domain; the target lives in the JSON config, which
+            # source_poll already reads. A missing node is not domain
+            # "general" — that fallback used to ingest payloads after delete.
+            try:
+                from app.db.neo4j.sources import get_source
+
+                src = get_source(driver, source_id)
+            except Exception as exc:  # noqa: BLE001 — outage must not drop the inbox
+                log_swallowed_error("app.scheduler.webhook_drain.domain", exc)
+                continue
+            if src is None:
+                logger.warning(
+                    "webhook_drain: no Source for %s; dropping inbox without ingest",
+                    source_id,
+                )
                 try:
-                    with driver.session() as _s:
-                        _row = _s.run(
-                            "MATCH (src:Source {id: $id}) "
-                            "RETURN coalesce(src.domain, 'general') AS d",
-                            id=source_id,
-                        ).single()
-                        if _row and _row.get("d"):
-                            domain = _row["d"]
-                except Exception as exc:  # noqa: BLE001 — domain lookup best-effort
-                    log_swallowed_error("app.scheduler.webhook_drain.domain", exc)
+                    rc.delete(key)
+                except Exception as exc:  # noqa: BLE001 — leave the list if Redis refuses
+                    log_swallowed_error("app.scheduler.webhook_drain.drop_missing_source", exc)
+                else:
+                    dropped_missing += 1
+                continue
+            domain = "general"
+            cfg = src.get("config") if isinstance(src, dict) else None
+            if not isinstance(cfg, dict):
+                cfg = {}
+            chosen = cfg.get("domain") or (src.get("domain") if isinstance(src, dict) else None) or "general"
+            if isinstance(chosen, str) and chosen.strip():
+                domain = chosen.strip()
             while drained < max_per_run:
                 raw = rc.lpop(key)
                 if raw is None:
@@ -1982,6 +2192,8 @@ async def _run_webhook_drain() -> None:
 
         duration = time.time() - start
         detail = f"keys={len(keys)} ingested={ingested} failed={failed} drained={drained}/{max_per_run}"
+        if dropped_missing:
+            detail += f" dropped_missing={dropped_missing}"
         # AF-019: a run that drained entries but ingested nothing, or that hit
         # any failure, is not "success" — the prior unconditional success log
         # hid poisoned/empty drains from observability.
@@ -2358,6 +2570,7 @@ def start_scheduler() -> AsyncIOScheduler:
     _scheduler = AsyncIOScheduler(
         job_defaults={"misfire_grace_time": 300, "coalesce": True},
     )
+    _install_job_tracking(_scheduler)
 
     _scheduler.add_job(
         _run_rectify,
@@ -2544,16 +2757,15 @@ def start_scheduler() -> AsyncIOScheduler:
             max_instances=1,
         )
 
-    # Phase K2.4 — weekly wiki drift lint (Sunday 4 AM, after the
-    # tombstone purge). Two-pass scan: (a) entities with open
-    # contradictions on stale summaries (force refresh), (b) high-
-    # mention entities with no summary (debounced refresh).
-    # Empty SCHEDULE_WIKI_DRIFT_LINT disables.
-    if getattr(config, "SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * 0"):
+    # Phase K2.4 — daily wiki drift lint (4 AM). Two-pass scan: (a) entities
+    # whose contradiction finding is newer than the summary (forced refresh,
+    # or parked for a human with a reason), (b) active entities with no
+    # summary (bounded backfill). Empty SCHEDULE_WIKI_DRIFT_LINT disables.
+    if getattr(config, "SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * *"):
         _scheduler.add_job(
             _run_wiki_drift_lint,
             CronTrigger.from_crontab(
-                getattr(config, "SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * 0"),
+                getattr(config, "SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * *"),
             ),
             id="wiki_drift_lint",
             name="Wiki drift lint (contradictions + coverage gaps)",
@@ -2928,11 +3140,62 @@ def get_job_status() -> dict[str, Any]:
     if _scheduler is None:
         return {"status": "not_running", "jobs": []}
     jobs = []
-    for job in _scheduler.get_jobs():
+    for scheduled in _scheduler.get_jobs():
         jobs.append({
-            "id": job.id,
-            "name": job.name,
-            "next_run": str(job.next_run_time) if job.next_run_time else None,
-            "trigger": str(job.trigger),
+            "id": scheduled.id,
+            "name": scheduled.name,
+            "next_run": str(scheduled.next_run_time) if scheduled.next_run_time else None,
+            "trigger": str(scheduled.trigger),
         })
     return {"status": "running", "jobs": jobs}
+
+
+def _rfc3339(moment: datetime) -> str:
+    """RFC 3339 UTC with milliseconds and Z."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def _finished_job_name(scheduled: Any) -> str:
+    """The ``job`` field ``job.finished`` writes for this registration.
+
+    The tracking wrapper records that name. The scheduler id is the same
+    value when the job was registered with one; the wrapper wins if they differ.
+    """
+    tracked = getattr(scheduled.func, "tracked_job", None)
+    if isinstance(tracked, str) and tracked:
+        return tracked
+    return str(scheduled.id)
+
+
+def jobs_expected_body(now: datetime | None = None) -> tuple[int, dict[str, Any]]:
+    """Live schedule for GET /jobs/expected.
+
+    Each entry is the ``job.finished`` name, the trigger, and the next run.
+    No arguments, display names, or other payload. 503 when the scheduler
+    is not running.
+    """
+    from core.utils.version import get_version
+
+    checked = now if now is not None else datetime.now(timezone.utc)
+    body: dict[str, Any] = {
+        "service": "memory",
+        "version": get_version(),
+        "checked_at": _rfc3339(checked),
+        "jobs": [],
+    }
+    if _scheduler is None:
+        body["status"] = "not_running"
+        return int(HTTPStatus.SERVICE_UNAVAILABLE), body
+    entries: list[dict[str, Any]] = []
+    for scheduled in _scheduler.get_jobs():
+        nxt = scheduled.next_run_time
+        entries.append({
+            "job": _finished_job_name(scheduled),
+            "trigger": str(scheduled.trigger),
+            "next_run": _rfc3339(nxt) if nxt is not None else None,
+        })
+    body["jobs"] = entries
+    return int(HTTPStatus.OK), body

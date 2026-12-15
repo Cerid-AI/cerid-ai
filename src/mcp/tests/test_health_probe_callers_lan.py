@@ -79,9 +79,13 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def lan_server():
+def lan_server(tmp_path_factory):
     """The real app, real uvicorn, LAN-declared bind, key enforced."""
     port = _free_port()
+    # A file, not a pipe: the server logs ~60 KB before it binds and nothing drains a pipe, so a full
+    # 64 KB pipe buffer blocks its next log write and every request then times out.
+    log_path = tmp_path_factory.mktemp("lan-server") / "server.log"
+    log = log_path.open("w")
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "app.main:app",
@@ -95,7 +99,7 @@ def lan_server():
             "CERID_BIND_ADDR": "0.0.0.0",
             "CERID_API_KEY": LAN_API_KEY,
         },
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=log, stderr=subprocess.STDOUT, text=True,
     )
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
@@ -104,7 +108,7 @@ def lan_server():
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 break
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            out = log_path.read_text()
             pytest.fail(f"LAN server exited before binding:\n{out[-3000:]}")
         time.sleep(0.25)
     else:  # pragma: no cover - CI slowness
@@ -118,6 +122,7 @@ def lan_server():
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:  # pragma: no cover - defensive
             proc.kill()
+        log.close()
 
 
 def _get(url: str, key: str | None = None) -> int:

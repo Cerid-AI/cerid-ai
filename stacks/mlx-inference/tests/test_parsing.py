@@ -174,6 +174,52 @@ def test_harmony_without_tools_returns_the_final_channel(harmony):
     assert got["content"] == "Hi" and got["calls"] == []
 
 
+# -- thinking split off before the tag parser ---------------------------------------
+
+
+def test_split_thinking_leaves_a_reply_with_no_close_whole():
+    assert serve.split_thinking("just the answer") == (None, "just the answer")
+    assert serve.split_thinking("<think>cut off mid thought") == (None, "<think>cut off mid thought")
+
+
+def test_split_thinking_separates_reasoning_from_the_answer():
+    assert serve.split_thinking("<think>because</think>answer") == ("because", "answer")
+    assert serve.split_thinking("<think>\nbecause\n</think>\n\nanswer") == ("because", "answer")
+    assert serve.split_thinking("because</think>  answer") == ("because", "answer")
+    assert serve.split_thinking("</think>answer") == (None, "answer")
+    assert serve.split_thinking("<think>a</think>b</think>c") == ("a", "b</think>c")
+
+
+def test_parse_reply_lifts_thinking_and_leaves_a_closed_thought_out_of_content():
+    got = serve.parse_reply("qwen3_coder", "<think>hmm</think>Hello", [], None, "stop")
+    assert got == {"content": "Hello", "reasoning": "hmm", "calls": [], "finish": "stop", "error": None}
+    whole = serve.parse_reply("qwen3_coder", "<think>cut off", [], None, "length")
+    assert whole["reasoning"] is None and whole["content"] == "<think>cut off" and whole["finish"] == "length"
+
+
+def test_qwen_call_after_a_thought_parses_and_keeps_the_thought(parsers):
+    text = (
+        "<think>use the tool</think>\n"
+        "<tool_call>\n<function=get_weather>\n<parameter=location>\nOslo\n</parameter>\n</function>\n</tool_call>"
+    )
+    got = parse("qwen3_coder", text)
+    assert got["reasoning"] == "use the tool"
+    assert got["content"] is None
+    assert got["calls"] == [{"name": "get_weather", "arguments": {"location": "Oslo"}}]
+    assert got["finish"] == "tool_calls"
+
+
+def test_chat_reply_strips_thinking_from_a_stopped_answer():
+    stats = {
+        "text": "<think>hmm</think>Hello",
+        "tokens": [],
+        "finish": "stop",
+        "content": "<think>hmm</think>Hi",
+    }
+    got = serve.chat_reply(None, stats, None)
+    assert got["reasoning"] == "hmm" and got["content"] == "Hi"
+
+
 # -- response shapes ------------------------------------------------------------
 
 

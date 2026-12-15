@@ -64,7 +64,7 @@ cerid-ai-internal/
 │   │   ├── routing/         # Smart router, model providers
 │   │   └── utils/           # Embeddings, circuit breaker, LLM client, temporal, diversity, text, etc.
 │   ├── app/                 # Application layer (concrete implementations)
-│   │   ├── routers/         # ~68 router modules (count drifts — ls src/mcp/app/routers/)
+│   │   ├── routers/         # ~77 router modules (count drifts — ls src/mcp/app/routers/)
 │   │   ├── agents/          # Orchestration wrappers: assembler, curator, decomposer, memory,
 │   │   │                    #                        retrieval_orchestrator, templates, triage,
 │   │   │                    #                        hallucination/{confidence, verdict_parsing, ...}
@@ -691,12 +691,32 @@ Link tuples in the API are 4-tuples `[src_idx, tgt_idx, weight, kind]` where `ki
 
 ### Observability (Phase K6)
 
-`/health.wiki_freshness` returns six metrics in one Cypher round-
-trip: total/active entity counts, coverage %, unresolved
-contradictions, 24h log activity. Surfaces in Settings →
+`/health.wiki_freshness` returns total/active entity counts, coverage %,
+contradiction counts, and 24h log activity. Surfaces in Settings →
 Diagnostics → Analytics via `KnowledgePanel`. Preservation
 invariants (`tests/test_knowledge_architecture_invariants.py`)
 gate the wiring against regression.
+
+- **Unresolved** has one definition, shared by `/health` and the scheduler
+  (`UNRESOLVED_CONTRADICTION_PREDICATE` in `app/db/neo4j/wiki.py`): the
+  entity has no summary, or a `ContradictionFinding` is newer than its
+  `summary_updated_at`.
+- **Resolver** — `wiki_drift_lint` (daily 04:00, `SCHEDULE_WIKI_DRIFT_LINT`,
+  `WIKI_DRIFT_LINT_LIMIT` per run) gives every unresolved entity a terminal
+  outcome: a forced sweep-origin refresh that rewrites the summary, or
+  `wiki_needs_human_reason` (`junk_entity_name`, `human_edit_protected`,
+  `refresh_failed` after `WIKI_REFRESH_MAX_FAILURES`,
+  `refresh_skipped:<why>`). `/health` reports those as
+  `contradictions_needing_human` (+ `_by_reason`), not as unresolved. A
+  fresh summary or a newer finding clears the state.
+- **Backfill** — the same job enqueues summaries for every *active* entity
+  (`mention_count >= WIKI_ACTIVE_MIN_MENTIONS`, default 5, the threshold
+  `/health` uses) with no summary, bounded by `WIKI_BACKFILL_LIMIT` (100)
+  per run, and logs `picked/enqueued/failed` via the scheduler log.
+- **Coverage target** — only active entities are deliberately summarised.
+  `coverage_pct` (all entities) is therefore low by design; the payload's
+  `coverage_target`, `summarised_scope` and `coverage_note` say so. Track
+  `active_coverage_pct`.
 
 See [`docs/COMPLETED_PHASES.md`](COMPLETED_PHASES.md) for the
 Phase K1-K6 cumulative metrics and the

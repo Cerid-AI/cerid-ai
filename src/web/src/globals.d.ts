@@ -3,11 +3,16 @@
 
 /**
  * Version baked at build time from `src/web/package.json` — see the `define`
- * block in `vite.config.ts`.
+ * block in `vite.config.ts`. That manifest tracks `pyproject.toml`
+ * `[project].version`, which is what the API reports.
  *
- * It exists because `VITE_APP_VERSION` is threaded through docker-compose as
- * `${VITE_APP_VERSION:-}` and nothing ever set it, so every production build
- * reported its Sentry release as "dev". The runtime env still wins when set;
- * this is the honest default underneath it.
+ * `window.__ENV__.VITE_APP_VERSION` is the runtime value (the container
+ * entrypoint fills it from the same toml when the operator does not set it)
+ * and wins when it is non-empty.
  */
 declare const __APP_VERSION__: string
+
+declare module "*.html?raw" {
+  const src: string
+  export default src
+}

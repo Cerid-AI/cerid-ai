@@ -35,7 +35,10 @@ describe("useConversations", () => {
       id = result.current.create(DEFAULT_MODEL)
     })
 
-    expect(result.current.conversations).toHaveLength(1)
+    // A new chat is active in the panel, but it is not a list row until it
+    // has a message.
+    expect(result.current.conversations).toHaveLength(0)
+    expect(result.current.visibleConversations).toHaveLength(0)
     expect(result.current.activeId).toBe(id!)
     expect(result.current.active?.model).toBe(DEFAULT_MODEL)
     expect(result.current.active?.title).toBe("New conversation")
@@ -125,7 +128,13 @@ describe("useConversations", () => {
     let id1: string
     let id2: string
     act(() => { id1 = result.current.create(DEFAULT_MODEL) })
+    act(() => {
+      result.current.addMessage(id1!, { id: "m1", role: "user", content: "First chat", timestamp: 1 })
+    })
     act(() => { id2 = result.current.create(DEFAULT_MODEL) })
+    act(() => {
+      result.current.addMessage(id2!, { id: "m2", role: "user", content: "Second chat", timestamp: 2 })
+    })
 
     // id2 is now active (most recent, at index 0)
     expect(result.current.activeId).toBe(id2!)
@@ -136,13 +145,20 @@ describe("useConversations", () => {
     expect(result.current.activeId).toBe(id1!)
   })
 
-  it("persists conversations to localStorage", () => {
+  it("persists a conversation to localStorage once it has a message", () => {
     const { result } = renderHook(() => useConversations())
 
-    act(() => { result.current.create(DEFAULT_MODEL) })
+    let id = ""
+    act(() => { id = result.current.create(DEFAULT_MODEL) })
+    expect(store["cerid-conversations"]).toBeUndefined()
+
+    act(() => {
+      result.current.addMessage(id, { id: "m1", role: "user", content: "Saved turn", timestamp: 1 })
+    })
 
     const stored = JSON.parse(store["cerid-conversations"] ?? "[]")
     expect(stored).toHaveLength(1)
+    expect(stored[0].messages[0].content).toBe("Saved turn")
   })
 
   it("preserves sourcesUsed through add/update cycle", () => {

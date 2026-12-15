@@ -113,7 +113,11 @@ class TestFallbackAcrossVectorSpacesFailsClosed:
         monkeypatch.setenv("QUENCHFORGE_EMBED_MODEL", QF_MODEL)
         monkeypatch.setattr(emb.config, "EMBEDDING_MODEL", QF_MODEL)
 
-        fn = _fn()
+        # The in-process leg loads self._model_id, so it is that model — not
+        # only the config string — that has to match the daemon's.
+        fn = emb.OnnxEmbeddingFunction(
+            model_id=f"nomic-ai/{QF_MODEL}", onnx_filename="onnx/model.onnx", dimensions=768,
+        )
         monkeypatch.setattr(
             "core.utils.async_bridge.run_async",
             lambda coro, timeout=None: (_ for _ in ()).throw(

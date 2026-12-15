@@ -1078,7 +1078,7 @@ def _posts_for(thread: TriagedThread, excerpt: str) -> list[dict[str, Any]]:
         return []
     base = f"inbox_triage:{thread.source}:{thread.thread_id}"
     if thread.utility == "financial":
-        # One row, in the mail domain, typed so cerid-finance's record-typed
+        # One row, in the inbox domain, typed so cerid-finance's record-typed
         # grant (CONSUMER_REGISTRY) can read it and nothing else from inbox.
         return [
             {
@@ -1108,7 +1108,68 @@ def _posts_for(thread: TriagedThread, excerpt: str) -> list[dict[str, Any]]:
     ]
 
 
+def _metadata_for_inprocess_ingest(item: dict[str, Any]) -> dict[str, Any]:
+    """Metadata ``POST /ingest/structured`` would hand to ``ingest_content``.
+
+    ``source_id`` on a triage row is ``inbox_triage:<provider>:<thread>``, not
+    a :Source UUID. The HTTP handler reclassifies that as ``external_id`` and
+    stamps ``source_kind`` from ``X-Client-ID``. The in-process sink has to do
+    the same, or a re-triage with edited text inserts a second artifact.
+    """
+    metadata = dict(item.get("metadata") or {})
+    source_id = item.get("source_id")
+    if not source_id:
+        return metadata
+    import uuid
+
+    try:
+        uuid.UUID(str(source_id))
+        is_uuid = True
+    except (ValueError, AttributeError, TypeError):
+        is_uuid = False
+    if is_uuid:
+        metadata.setdefault("source_id", str(source_id))
+        return metadata
+    metadata.setdefault("external_id", str(source_id))
+    metadata.setdefault("source_kind", "inbox_triage")
+    return metadata
+
+
+def _artifact_id_from_sink(result: Any) -> str | None:
+    if isinstance(result, dict):
+        artifact_id = result.get("artifact_id") or result.get("id")
+        return str(artifact_id) if artifact_id else None
+    if isinstance(result, str) and result:
+        return result
+    return None
+
+
 async def _post_ingest(mcp_base_url: str, item: dict[str, Any], domain: str) -> str | None:
+    """Persist one triage row into ``domain``.
+
+    Prefer the in-process ingest sink startup wires (``app.main`` →
+    ``ingest_content``). That path does not cross the API-key gate. When the
+    sink is unwired, fall back to ``POST /ingest/structured`` and send
+    ``CERID_API_KEY`` the same way the daily digest does — a keyed server
+    otherwise 401s and ``domain_inbox`` stays empty.
+    """
+    from core.ingest.sources.ingest_sink import get_source_ingest_fn
+
+    sink = get_source_ingest_fn()
+    if sink is not None:
+        try:
+            result = await sink(
+                item["content"],
+                domain=domain,
+                metadata=_metadata_for_inprocess_ingest(item),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_swallowed_error("inbox_triage.persist", exc)
+            return None
+        return _artifact_id_from_sink(result)
+
+    import os
+
     import httpx
 
     payload = {
@@ -1117,12 +1178,16 @@ async def _post_ingest(mcp_base_url: str, item: dict[str, Any], domain: str) -> 
         "source_id": item["source_id"],
         "metadata": item["metadata"],
     }
+    headers = {"X-Client-ID": "inbox_triage"}
+    api_key = os.getenv("CERID_API_KEY", "")
+    if api_key:
+        headers["X-API-Key"] = api_key
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"{mcp_base_url}/ingest/structured",
                 json=payload,
-                headers={"X-Client-ID": "inbox_triage"},
+                headers=headers,
             )
         if resp.status_code != HTTPStatus.OK:
             logger.warning(

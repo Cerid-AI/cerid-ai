@@ -4,9 +4,10 @@
 
 """Block test shapes that make a test pass without testing anything.
 
-Each rule here graduated from a real incident recorded in ``tasks/lessons.md``.
-They are grouped because they share one failure mode: the test goes green, the
-suite count goes up, and the thing it claims to cover is unprotected.
+Each rule here graduated from a real incident recorded in the lessons archive
+(``tasks/archive/lessons-through-2026-11-20.md``). They are grouped because
+they share one failure mode: the test goes green, the suite count goes up, and
+the thing it claims to cover is unprotected.
 
     TA001  asyncio.get_event_loop() in a test body
            Passes in isolation, raises "There is no current event loop" once any
@@ -612,8 +613,8 @@ def main(argv: list[str]) -> int:
         print("\n".join(regressions), file=sys.stderr)
         print(
             "\nRun `python scripts/lint-test-antipatterns.py --list` for details. "
-            "Each rule's rationale is in the module docstring and "
-            "tasks/lessons.md. If the shape is genuinely intended, annotate the "
+            "Each rule's rationale is in the module docstring. "
+            "If the shape is genuinely intended, annotate the "
             "line: `# lint-test-antipatterns: allow <CODE> — reason`.",
             file=sys.stderr,
         )

@@ -16,7 +16,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Plus, X, Upload, Link as LinkIcon, FileText, Loader2 } from "lucide-react"
+import { useQueryClient } from "@tanstack/react-query"
 import { uploadFile, ingestUrl } from "@/lib/api/kb"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import { withViewTransition } from "@/lib/view-transitions"
 import { useAgentActivityStream } from "@/hooks/use-agent-activity-stream"
 
@@ -27,6 +29,7 @@ type CaptureMode = "url" | "note" | "upload"
 const TITLE_WAIT_MS = 30_000
 
 export function QuickCaptureFab() {
+  const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<CaptureMode>("note")
   const [url, setUrl] = useState("")
@@ -107,6 +110,7 @@ export function QuickCaptureFab() {
     setStatus(`Ingesting ${file.name}…`)
     try {
       await uploadFile(file)
+      invalidateKnowledgeCounts(queryClient)
       setStatus(`Ingested ${file.name}`)
       window.setTimeout(() => {
         setOpen(false)
@@ -117,7 +121,7 @@ export function QuickCaptureFab() {
     } finally {
       setBusy(false)
     }
-  }, [])
+  }, [queryClient])
 
   const handleNoteSave = useCallback(async () => {
     if (!note.trim()) return
@@ -136,6 +140,7 @@ export function QuickCaptureFab() {
       // Quick mode: the server acknowledges on persist and enriches in a
       // processor job; the final title arrives on the activity stream above.
       const saved = await uploadFile(file, { quick: true })
+      invalidateKnowledgeCounts(queryClient)
       setStatus("Note saved")
       setNote("")
       if (saved.enrichment === "queued" && saved.artifact_id) {
@@ -151,7 +156,7 @@ export function QuickCaptureFab() {
     } finally {
       setBusy(false)
     }
-  }, [note])
+  }, [note, queryClient])
 
   const handleUrlIngest = useCallback(async () => {
     if (!url.trim()) return
@@ -159,6 +164,7 @@ export function QuickCaptureFab() {
     setStatus(`Capturing ${url}…`)
     try {
       await ingestUrl(url)
+      invalidateKnowledgeCounts(queryClient)
       setStatus("Captured")
       window.setTimeout(() => {
         setOpen(false)
@@ -170,7 +176,7 @@ export function QuickCaptureFab() {
     } finally {
       setBusy(false)
     }
-  }, [url])
+  }, [url, queryClient])
 
   // Drop handler (Files dragged onto the modal)
   const onDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {

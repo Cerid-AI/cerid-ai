@@ -6,9 +6,12 @@
 
 Task 2.3 — collapses existing Entity nodes that resolve to the same new
 canonical id (via ``resolve_canonical`` Tier A + B only) into a single
-surviving node.  Re-points ``MENTIONS``, ``CO_MENTIONED``, and
-``IN_COMMUNITY`` edges onto the survivor; sums ``mention_count``; keeps
-the highest-confidence (or longest) surface-form ``name``.
+surviving node.  Re-points ``MENTIONS``, ``CO_MENTIONED``,
+``IN_COMMUNITY``, ``HAS_FACT``, and ``FACT_OBJECT`` edges onto the
+survivor; sums ``mention_count``; keeps the highest-confidence (or
+longest) surface-form ``name``. ``subject_id`` / ``object_id`` move
+with the fact edges so a later DETACH DELETE of the loser cannot leave
+a :Fact with no inbound HAS_FACT.
 
 Task 2.5 — wires Tier C (embedding nearest-canonical) into the grouping
 pass.  When ``embed_fn`` is provided to ``run_merge`` AND
@@ -279,7 +282,8 @@ def _pick_survivor_name(rows: list[dict[str, Any]]) -> str:
 #      b. Re-point CO_MENTIONED edges (both directions).
 #      c. Re-point IN_COMMUNITY edges.
 #      d. Sum the loser's mention_count into the survivor.
-#      e. DELETE the loser node.
+#      e. Re-point HAS_FACT (subject_id) and FACT_OBJECT (object_id).
+#      f. DELETE the loser node.
 # ---------------------------------------------------------------------------
 
 _CYPHER_REPOINT_MENTIONS = """\
@@ -344,6 +348,37 @@ WITH survivor, pair, pair.community AS comm, pair.rel AS oldrel
 FOREACH (_ IN CASE WHEN comm IS NULL THEN [] ELSE [1] END |
     MERGE (survivor)-[:IN_COMMUNITY]->(comm)
     DELETE oldrel
+)
+"""
+
+# HAS_FACT / FACT_OBJECT are not in the MENTIONS re-point above. Moving
+# them before DETACH DELETE keeps the :Fact reachable. The Cypher must not
+# mention MENTIONS: the alias-merge tests classify that re-point by substring.
+_CYPHER_REPOINT_HAS_FACT = """\
+MATCH (loser:Entity {canonical_id: $loser_id})
+MATCH (survivor:Entity {canonical_id: $survivor_id})
+OPTIONAL MATCH (loser)-[old:HAS_FACT]->(f:Fact)
+WITH survivor, collect({fact: f, rel: old}) AS rels
+UNWIND CASE WHEN size(rels) = 0 THEN [null] ELSE rels END AS pair
+WITH survivor, pair.fact AS fact, pair.rel AS oldrel
+FOREACH (_ IN CASE WHEN fact IS NULL THEN [] ELSE [1] END |
+  MERGE (survivor)-[:HAS_FACT]->(fact)
+  DELETE oldrel
+  SET fact.subject_id = survivor.canonical_id
+)
+"""
+
+_CYPHER_REPOINT_FACT_OBJECT = """\
+MATCH (loser:Entity {canonical_id: $loser_id})
+MATCH (survivor:Entity {canonical_id: $survivor_id})
+OPTIONAL MATCH (f:Fact)-[old:FACT_OBJECT]->(loser)
+WITH survivor, collect({fact: f, rel: old}) AS rels
+UNWIND CASE WHEN size(rels) = 0 THEN [null] ELSE rels END AS pair
+WITH survivor, pair.fact AS fact, pair.rel AS oldrel
+FOREACH (_ IN CASE WHEN fact IS NULL THEN [] ELSE [1] END |
+  MERGE (fact)-[:FACT_OBJECT]->(survivor)
+  DELETE oldrel
+  SET fact.object_id = survivor.canonical_id
 )
 """
 
@@ -414,6 +449,16 @@ def _merge_cluster(
             )
             session.run(
                 _CYPHER_REPOINT_IN_COMMUNITY,
+                loser_id=loser_id,
+                survivor_id=survivor_id,
+            )
+            session.run(
+                _CYPHER_REPOINT_HAS_FACT,
+                loser_id=loser_id,
+                survivor_id=survivor_id,
+            )
+            session.run(
+                _CYPHER_REPOINT_FACT_OBJECT,
                 loser_id=loser_id,
                 survivor_id=survivor_id,
             )

@@ -18,11 +18,16 @@ if ! command -v jq >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ "$
   apt-get update -qq && apt-get install -y -qq --no-install-recommends jq
 fi
 
-pip install -r src/mcp/requirements.txt
-# requirements-dev.txt carries the test-only writers (reportlab builds PDF fixtures);
-# without it the PDF tests cannot even be collected here.
-pip install -r src/mcp/requirements-dev.txt
-pip install pytest pytest-asyncio httpx pytest-cov respx 'fakeredis>=2.0,<3'
+# The ranges in requirements.txt let this job resolve a newer sentry-sdk
+# than the one the call sites and the lock are written against. The
+# 2026-12-03 test job then failed at collection: sentry_sdk.scrubber is
+# not in the 3.x the float installed. The image installs the lock with
+# --require-hashes. mypy's job already does; this one has to as well.
+# The dev lock carries the test-only writers (reportlab builds PDF
+# fixtures) and the pytest pins. A third unpinned install upgrades the
+# runtime pin the two locks just made.
+pip install --require-hashes -r src/mcp/requirements.lock
+pip install --require-hashes -r src/mcp/requirements-dev.lock
 
 (
   cd src/mcp

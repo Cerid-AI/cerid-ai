@@ -35,6 +35,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("ai-companion.graph.contradictions")
 
 
+def _slug(expr: str) -> str:
+    return f"replace(toLower(trim(coalesce({expr}, ''))), ' ', '_')"
+
+
+# A finding stores its source artifact ids as one comma-joined string. It is
+# hidden when any of them sits in a domain locked to the reader.
+_NO_LOCKED_SOURCE = (
+    "NONE(aid IN split(coalesce(f.source_artifacts, ''), ',') WHERE EXISTS { "
+    "MATCH (a:Artifact {id: aid}) "
+    f"WHERE {_slug('a.domain')} IN $locked "
+    "OR EXISTS { MATCH (a)-[:BELONGS_TO]->(d:Domain) "
+    f"WHERE {_slug('d.name')} IN $locked }} }})"
+)
+
+
 def record_contradiction(driver: Any, finding: "ContradictionFinding") -> str:
     """Persist a :class:`~app.services.contradiction_log.ContradictionFinding`.
 
@@ -122,8 +137,11 @@ def list_contradictions(
     entity_slug: str | None = None,
     since: str | None = None,
     limit: int = 100,
+    locked: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return a list of ContradictionFinding rows as raw dicts.
+
+    ``locked`` (domain slugs) leaves out a finding drawn from any of them.
 
     Parameters
     ----------
@@ -147,6 +165,10 @@ def list_contradictions(
     if since:
         conditions.append("f.detected_at >= $since")
         params["since"] = since
+
+    if locked:
+        conditions.append(_NO_LOCKED_SOURCE)
+        params["locked"] = list(locked)
 
     if conditions:
         parts.append("WHERE " + " AND ".join(conditions))
@@ -172,6 +194,7 @@ def count_contradictions(
     *,
     entity_slug: str | None = None,
     since: str | None = None,
+    locked: list[str] | None = None,
 ) -> int:
     """Count the findings :func:`list_contradictions` would return with no limit."""
     parts = ["MATCH (f:ContradictionFinding)"]
@@ -185,6 +208,10 @@ def count_contradictions(
     if since:
         conditions.append("f.detected_at >= $since")
         params["since"] = since
+
+    if locked:
+        conditions.append(_NO_LOCKED_SOURCE)
+        params["locked"] = list(locked)
 
     if conditions:
         parts.append("WHERE " + " AND ".join(conditions))
@@ -201,17 +228,22 @@ def count_contradictions(
         raise
 
 
-def get_contradiction(driver: Any, finding_id: str) -> dict[str, Any] | None:
+def get_contradiction(
+    driver: Any, finding_id: str, *, locked: list[str] | None = None,
+) -> dict[str, Any] | None:
     """Fetch a single ContradictionFinding by ``finding_id``.
 
-    Returns ``None`` when no matching node exists.
+    Returns ``None`` when no matching node exists, or when it is drawn from a
+    ``locked`` domain.
     """
+    cypher = "MATCH (f:ContradictionFinding {finding_id: $finding_id}) "
+    params: dict[str, Any] = {"finding_id": finding_id}
+    if locked:
+        cypher += f"WHERE {_NO_LOCKED_SOURCE} "
+        params["locked"] = list(locked)
     try:
         with driver.session() as session:
-            result = session.run(
-                "MATCH (f:ContradictionFinding {finding_id: $finding_id}) RETURN f",
-                finding_id=finding_id,
-            )
+            result = session.run(cypher + "RETURN f", **params)
             record = result.single()
             if record is None:
                 return None

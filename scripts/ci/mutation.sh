@@ -8,7 +8,9 @@
 # Run from the repo root.
 set -euo pipefail
 
-pip install -r src/mcp/requirements.txt
-pip install pytest pytest-asyncio httpx pytest-cov respx 'fakeredis>=2.0,<3'
+# Same pin as scripts/ci/test.sh. A floated requirements.txt installed
+# sentry-sdk 3.x on 2026-12-03 and collection died on sentry_sdk.scrubber.
+pip install --require-hashes -r src/mcp/requirements.lock
+pip install --require-hashes -r src/mcp/requirements-dev.lock
 
 python scripts/mutation_check.py

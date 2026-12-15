@@ -326,6 +326,8 @@ async def _write_artifact(
             tags_json=meta.get("tags_json", "[]"),
             quality_score=float(meta.get("quality_score", 0.5)),
             client_source=meta.get("client_source", ""),
+            # Chunk metadata carries the last upsert's stamp, not every writer.
+            writer=graph.UNKNOWN_WRITER,
         )
         neo4j_ok = True
     except Exception as e:

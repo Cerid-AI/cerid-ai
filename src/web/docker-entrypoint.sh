@@ -13,11 +13,82 @@ HTML="${CERID_HTML_PATH:-/usr/share/nginx/html/index.html}"
 ENV_JS="${CERID_ENV_JS_PATH:-/usr/share/nginx/html/env-config.js}"
 VERSION_JS="${CERID_VERSION_JS_PATH:-/usr/share/nginx/html/version.json}"
 
+# [project].version from a pyproject.toml. nginx:alpine has no Python, so this
+# is awk. Double quotes are what this repo writes; single quotes are accepted
+# too. Prints nothing when the table has no version.
+pyproject_project_version() {
+  awk '
+    /^\[project\][[:space:]]*$/ { inp = 1; next }
+    /^\[/ { inp = 0 }
+    inp && /^version[[:space:]]*=/ {
+      v = $0
+      sub(/^version[[:space:]]*=[[:space:]]*["'"'"']/, "", v)
+      sub(/["'"'"'].*$/, "", v)
+      print v
+      exit
+    }
+  ' "$1" 2>/dev/null
+}
+
+# Walk up from $1. The first pyproject.toml with a [project] version wins.
+# From src/web that is the repo root — the file get_version() reports, and
+# the file `make version-file` / the API image copy into src/mcp/VERSION.
+release_version_from_tree() {
+  dir=$1
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -f "$dir/pyproject.toml" ]; then
+      found=$(pyproject_project_version "$dir/pyproject.toml")
+      if [ -n "$found" ]; then
+        printf '%s' "$found"
+        return 0
+      fi
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+# An explicit VITE_APP_VERSION wins, even over the file. Empty (what compose
+# passes as ${VITE_APP_VERSION:-}) is not explicit. Otherwise:
+#   1. pyproject.toml walked from this script (a checkout, and these tests)
+#   2. /etc/cerid/pyproject.toml (compose mounts the repo file; the image's
+#      copy of this script lives at / and has no parent checkout)
+#   3. /etc/cerid/release-version (Dockerfile build arg, when one was pinned)
+resolve_app_version() {
+  if [ -n "${VITE_APP_VERSION:-}" ]; then
+    printf '%s' "$VITE_APP_VERSION"
+    return 0
+  fi
+  script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd) || script_dir=""
+  if [ -n "$script_dir" ]; then
+    found=$(release_version_from_tree "$script_dir") || found=""
+    if [ -n "$found" ]; then
+      printf '%s' "$found"
+      return 0
+    fi
+  fi
+  if [ -f /etc/cerid/pyproject.toml ]; then
+    found=$(pyproject_project_version /etc/cerid/pyproject.toml)
+    if [ -n "$found" ]; then
+      printf '%s' "$found"
+      return 0
+    fi
+  fi
+  if [ -f /etc/cerid/release-version ]; then
+    found=$(tr -d ' \t\r\n' < /etc/cerid/release-version)
+    if [ -n "$found" ]; then
+      printf '%s' "$found"
+      return 0
+    fi
+  fi
+  return 0
+}
+
 # Write env config — values are JSON-escaped below before interpolation
 MCP_URL="${VITE_MCP_URL:-/api/mcp}"
 API_KEY="${VITE_CERID_API_KEY:-}"
 SENTRY_DSN_WEB="${VITE_SENTRY_DSN_WEB:-}"
-APP_VERSION="${VITE_APP_VERSION:-}"
+APP_VERSION=$(resolve_app_version)
 
 # Each value lands inside a double-quoted JS string in env-config.js. Escape
 # backslash + double-quote and strip CR/LF so an operator-supplied value can

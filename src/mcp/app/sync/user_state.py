@@ -227,16 +227,59 @@ def _is_conflict_copy(name: str) -> bool:
 # Settings
 # ---------------------------------------------------------------------------
 
+# Stamp keys are metadata, not settings. A caller must not move them by
+# merging a payload: web clients treat a newer updated_at as a server win.
+_DOCUMENT_STAMP_KEYS = frozenset({"updated_at", "machine_id"})
+
+
+def _merge_setting_values(existing: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Copy value keys from *settings* onto *existing*.
+
+    Returns True when a stored value changed. Stamp keys in *settings* are
+    ignored. A False return means the caller must leave the file, and
+    therefore ``updated_at``, untouched.
+    """
+    changed = False
+    for key, value in settings.items():
+        if key in _DOCUMENT_STAMP_KEYS:
+            continue
+        if key not in existing or existing[key] != value:
+            existing[key] = value
+            changed = True
+    return changed
+
 
 def write_settings(sync_dir: str, settings: dict[str, Any]) -> None:
-    """Merge *settings* into ``user/settings.json``."""
+    """Merge *settings* into ``user/settings.json``.
+
+    When every value is already stored, the file and its ``updated_at`` are
+    left untouched. A no-op write must not look like a newer server revision.
+    """
     path = _user_dir(sync_dir) / "settings.json"
     existing = _decrypt_dict(_read_json(path))
-    existing.update(settings)
+    if not _merge_setting_values(existing, settings):
+        return
     existing["updated_at"] = _now_iso()
     existing["machine_id"] = config.MACHINE_ID
     _write_json(path, _encrypt_dict(existing))
     logger.info("Wrote settings to %s", path)
+
+
+def replace_settings_document(sync_dir: str, document: dict[str, Any]) -> None:
+    """Replace ``user/settings.json`` with *document*, keeping its updated_at.
+
+    Unlike :func:`write_settings`, this does not merge and does not stamp a
+    new ``updated_at``. An empty document removes the file, which is what a
+    missing snapshot reads back as. Ordinary writes cannot choose the stamp;
+    this path is only for putting a snapshot back.
+    """
+    path = _user_dir(sync_dir) / "settings.json"
+    if not document:
+        path.unlink(missing_ok=True)
+        logger.info("Removed settings document at %s", path)
+        return
+    _write_json(path, _encrypt_dict(dict(document)))
+    logger.info("Replaced settings document at %s", path)
 
 
 async def _write_with_edeadlk_retry(
@@ -335,6 +378,21 @@ async def write_settings_with_retry(
     )
 
 
+async def replace_settings_document_with_retry(
+    sync_dir: str, document: dict[str, Any]
+) -> bool:
+    """EDEADLK-retrying wrapper for :func:`replace_settings_document`."""
+    return await _write_with_edeadlk_retry(
+        replace_settings_document, sync_dir, document,
+        label="settings",
+        user_message=(
+            "Settings were not restored to cloud sync — another process "
+            "(likely Dropbox) held the file lock. Try again or pause "
+            "Dropbox briefly."
+        ),
+    )
+
+
 def read_settings(sync_dir: str) -> dict[str, Any]:
     """Read settings from ``user/settings.json``. Returns empty dict if missing."""
     return _decrypt_dict(_read_json(_user_dir(sync_dir) / "settings.json"))
@@ -344,11 +402,13 @@ def write_host_settings(path: str, settings: dict[str, Any]) -> None:
     """Merge *settings* into this machine's own settings file.
 
     The file is never synced, so it is neither encrypted nor stamped with a
-    machine id.
+    machine id. A payload whose values are already stored leaves the file
+    and its ``updated_at`` untouched.
     """
     target = Path(path)
     existing = _read_json(target)
-    existing.update(settings)
+    if not _merge_setting_values(existing, settings):
+        return
     existing["updated_at"] = _now_iso()
     _write_json(target, existing)
     logger.info("Wrote host settings to %s", target)

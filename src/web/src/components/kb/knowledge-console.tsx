@@ -33,7 +33,7 @@ import { DomainFilter } from "./domain-filter"
 import { ProgressBar } from "@/components/ui/progress-bar"
 import { cn } from "@/lib/utils"
 import { RelevanceBar } from "@/components/ui/relevance-bar"
-import { fetchDataSources, updateSettings } from "@/lib/api"
+import { dataSourceIsActive, fetchDataSources, updateSettings } from "@/lib/api"
 import { useNavigation } from "@/contexts/navigation-context"
 import { IngestionProgress } from "./ingestion-progress"
 import { ForgetSelectionBar, SelectableRow } from "./forget-selection"
@@ -189,13 +189,13 @@ function DataSourceIndicator() {
 
   if (!data?.sources?.length) return null
 
-  const enabledCount = data.sources.filter((s) => s.enabled && s.configured).length
+  const activeCount = data.sources.filter(dataSourceIsActive).length
 
   return (
     <div className="mt-1.5 space-y-1">
       <div className="flex items-center justify-between gap-2">
         <p className="text-label-xs text-muted-foreground font-medium">
-          APIs ({enabledCount}/{data.sources.length} active)
+          APIs ({activeCount}/{data.sources.length} active)
         </p>
         <button
           type="button"
@@ -209,7 +209,7 @@ function DataSourceIndicator() {
       {data.sources.map((src) => (
         <div key={src.name} className="flex items-center justify-between rounded-md bg-muted/30 px-2 py-1">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", src.enabled && src.configured ? "bg-green-500" : "bg-muted-foreground/40")} />
+            <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", dataSourceIsActive(src) ? "bg-green-500" : "bg-muted-foreground/40")} />
             <span className="text-label-xs truncate">{src.name}</span>
             {src.requires_api_key && !src.configured && (
               <Badge variant="outline" className="text-label-xxs px-1 py-0 text-amber-600 dark:text-yellow-400 border-yellow-500/30">key needed</Badge>

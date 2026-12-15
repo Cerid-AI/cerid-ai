@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Cerid AI. All rights reserved.
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
-"""The sensitive-domain privacy filter is enforced at the retrieval chokepoint.
+"""The key_pii read lock is enforced at the retrieval chokepoint.
 
 F018: ``utils.domain_privacy.visible_domains`` was applied by exactly one
 caller (``pkb_search_filtered``), so ``/query``, ``/sdk/v1/search`` and the
@@ -39,7 +39,7 @@ class _RecordingChromaClient:
         self.opened: list[str] = []
 
     def list_collections(self) -> list[SimpleNamespace]:
-        return [SimpleNamespace(name=config.collection_name(d)) for d in config.DOMAINS]
+        return [SimpleNamespace(name=config.collection_name(d)) for d in (*config.DOMAINS, "key_pii")]
 
     def get_collection(self, name: str) -> Any:
         self.opened.append(name)
@@ -53,101 +53,89 @@ def _no_bm25(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bm25_mod, "is_available", lambda: False)
 
 
-def _opt_in(monkeypatch: pytest.MonkeyPatch, value: bool) -> None:
-    import config.settings
+@pytest.fixture
+def _as_gui():
+    from core.utils.tracing import client_id_var
 
-    monkeypatch.setattr(config.settings, "SENSITIVE_DOMAIN_RETRIEVAL_ENABLED", value)
+    token = client_id_var.set("gui")
+    yield
+    client_id_var.reset(token)
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_bm25")
-async def test_explicit_sensitive_domain_never_reaches_chroma(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """domains=["messages"] with the opt-in OFF must open no collection."""
+@pytest.mark.usefixtures("_no_bm25", "_as_gui")
+async def test_named_key_pii_never_reaches_chroma() -> None:
+    """domains=["key_pii"] without the grant must open no collection."""
     from core.agents import query_agent
 
-    _opt_in(monkeypatch, False)
     client = _RecordingChromaClient()
 
     results = await query_agent.multi_domain_query(
-        query="what did we say about the divorce",
-        domains=["messages"],
-        top_k=5,
-        chroma_client=client,
+        query="what is the routing number", domains=["key_pii"], top_k=5, chroma_client=client,
     )
 
-    assert client.opened == [], (
-        f"privacy-gated domain reached ChromaDB: {client.opened!r}"
-    )
+    assert client.opened == [], f"read-locked domain reached ChromaDB: {client.opened!r}"
     assert results == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_bm25")
-async def test_all_domains_scan_skips_sensitive_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """domains=None means "every domain" — the gated ones are still gated."""
+@pytest.mark.usefixtures("_no_bm25", "_as_gui")
+async def test_messages_are_searched_like_any_domain() -> None:
+    """Content decides, never source: a messages domain is ordinary."""
     from core.agents import query_agent
 
-    _opt_in(monkeypatch, False)
     client = _RecordingChromaClient()
 
-    await query_agent.multi_domain_query(
-        query="anything",
-        domains=None,
-        top_k=3,
-        chroma_client=client,
-    )
-
-    assert config.collection_name("messages") not in client.opened
-    assert config.collection_name("general") in client.opened
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_bm25")
-async def test_opt_in_restores_sensitive_domain(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With SENSITIVE_DOMAIN_RETRIEVAL_ENABLED on, the domain is searched."""
-    from core.agents import query_agent
-
-    _opt_in(monkeypatch, True)
-    client = _RecordingChromaClient()
-
-    await query_agent.multi_domain_query(
-        query="anything",
-        domains=["messages"],
-        top_k=3,
-        chroma_client=client,
-    )
+    await query_agent.multi_domain_query(query="anything", domains=["messages"], top_k=3, chroma_client=client)
 
     assert client.opened == [config.collection_name("messages")]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_bm25")
-async def test_agent_query_reports_only_visible_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The envelope must not claim a gated domain was searched."""
+async def test_a_client_grant_opens_key_pii_only_for_that_client() -> None:
+    import config.settings
+    from core.agents import query_agent
+    from core.utils.tracing import client_id_var
+
+    registry = config.settings.CONSUMER_REGISTRY
+    previous = registry.get("key-reader")
+    registry["key-reader"] = {"key_pii_domains": True}
+    token = client_id_var.set("key-reader")
+    try:
+        granted = _RecordingChromaClient()
+        await query_agent.multi_domain_query(query="anything", domains=["key_pii"], top_k=3, chroma_client=granted)
+        assert granted.opened == [config.collection_name("key_pii")]
+
+        other = client_id_var.set("unknown")
+        try:
+            denied = _RecordingChromaClient()
+            await query_agent.multi_domain_query(query="anything", domains=["key_pii"], top_k=3, chroma_client=denied)
+            assert denied.opened == []
+        finally:
+            client_id_var.reset(other)
+    finally:
+        client_id_var.reset(token)
+        if previous is None:
+            registry.pop("key-reader", None)
+        else:
+            registry["key-reader"] = previous
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_bm25", "_as_gui")
+async def test_agent_query_naming_a_locked_domain_is_restricted_not_empty() -> None:
+    """The envelope says the read was refused; the routes turn that into a 403."""
     from core.agents import query_agent
 
-    _opt_in(monkeypatch, False)
     client = _RecordingChromaClient()
 
     result = await query_agent.agent_query(
-        query="anything",
-        domains=["messages"],
-        top_k=3,
-        use_reranking=False,
-        chroma_client=client,
+        query="anything", domains=["key_pii"], top_k=3, use_reranking=False, chroma_client=client,
     )
 
-    assert client.opened == [], f"gated domain reached ChromaDB: {client.opened!r}"
-    assert result.get("domains_searched") == []
-    assert result.get("sources") == []
+    assert client.opened == [], f"locked domain reached ChromaDB: {client.opened!r}"
+    assert result.get("retrieval_reason") == "consumer_domain_restricted"
 
 
 @pytest.mark.asyncio
@@ -161,7 +149,6 @@ async def test_adjacent_expansion_respects_allowed_domains(
     """
     from core.agents import query_agent
 
-    _opt_in(monkeypatch, False)
     client = _RecordingChromaClient()
 
     await query_agent.agent_query(

@@ -48,9 +48,12 @@ FROM python:3.12.14-slim-trixie
 
 # Disable chromadb's client-side posthog telemetry. Chromadb reads these at
 # module import time, before any Python code can override via Settings(...).
-# Aligns with cerid's self-hosted privacy-first default.
+# Aligns with cerid's self-hosted privacy-first default. ORT_DISABLE_TELEMETRY
+# stops onnxruntime's event uploader, whose thread can also abort the process
+# at exit by locking a mutex that static teardown already destroyed.
 ENV ANONYMIZED_TELEMETRY=false \
-    CHROMA_ANONYMIZED_TELEMETRY=false
+    CHROMA_ANONYMIZED_TELEMETRY=false \
+    ORT_DISABLE_TELEMETRY=1
 
 # ffmpeg is REQUIRED, not optional: the meeting_capture Pro plugin ships in
 # this image and cannot run without it. decode.py shells out to the `ffmpeg`

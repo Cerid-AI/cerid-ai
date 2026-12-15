@@ -51,6 +51,8 @@ THIRD_PARTY: dict[str, str] = {
 }
 THIRD_PARTY_PREFIXES: dict[str, str] = {
     "tasks/archive/ux-audit-2026-04-24/": "generated Google Lighthouse reports (Apache-2.0, Google LLC)",
+    "src/mcp/core/telemetry_kit/": "estate telemetry kit vendored from cerid-stage (Apache-2.0, operator ruling 2026-11-25)",
+    "stacks/mlx-inference/telemetry_kit/": "estate telemetry kit vendored from cerid-stage (Apache-2.0, operator ruling 2026-11-25)",
 }
 
 SKIP_SUBSTRINGS = ("node_modules/", "/dist/", "/out/", "package-lock.json")

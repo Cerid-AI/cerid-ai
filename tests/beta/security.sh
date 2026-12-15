@@ -95,7 +95,7 @@ sec03_check() {
   start=$(date +%s%N 2>/dev/null || python3 -c "import time; print(int(time.time()*1e9))")
 
   local output
-  output=$(docker exec ai-companion-redis redis-cli ping 2>&1 || echo "ERROR")
+  output=$(docker exec "$BETA_REDIS_CONTAINER" redis-cli ping 2>&1 || echo "ERROR")
 
   end=$(date +%s%N 2>/dev/null || python3 -c "import time; print(int(time.time()*1e9))")
   duration=$(awk "BEGIN{printf \"%.2f\", ($end - $start)/1000000000}")

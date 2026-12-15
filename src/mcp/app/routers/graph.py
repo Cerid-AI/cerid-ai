@@ -2657,12 +2657,13 @@ async def get_domains(include_internal: bool = Query(default=False)) -> DomainsR
     # retrieval never reaches those, so a filter chip for one invites a search
     # the owner did not mean to run.
     from app.db.neo4j.wiki import _hidden_domains  # noqa: PLC0415
-    from utils.domain_privacy import operational_domains  # noqa: PLC0415
+    from utils.domain_privacy import is_read_locked, operational_domains  # noqa: PLC0415
     hidden = set() if include_internal else _hidden_domains() | operational_domains()
 
     domains_out: list[DomainSummary] = []
     for d in raw.get("domains") or []:
-        if d.get("name") in hidden:
+        # key_pii without its grant stays hidden even with include_internal.
+        if d.get("name") in hidden or is_read_locked(d.get("name") or ""):
             continue
         sub_cats = [
             DomainSubCategory(

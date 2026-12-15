@@ -43,7 +43,9 @@ def get_routing_snapshot() -> dict[str, dict[str, Any]]:
 
         {
           "llm":    {"provider": "quenchforge"|"ollama"|"openrouter", "url": "...", "model": "..."},
-          "embed":  {"provider": "quenchforge"|"sidecar"|"in-process", "url"?, "model"?},
+          "embed":  {"provider": "quenchforge"|"sidecar"|"in-process", "url"?, "model"?,
+                     "config_mismatch": None | {embedding_model, served_model,
+                     stored_models, compared_against, conflicts}},
           "rerank": {"provider": "quenchforge"|"sidecar"|"in-process", "url"?, "model"?},
           "sparse": {"provider": "sidecar"|"in-process"|"disabled", "note"?},
           "nli":    {"provider": "in-process", "note": "..."},
@@ -100,6 +102,18 @@ def get_routing_snapshot() -> dict[str, dict[str, Any]]:
         }
         if embed_provider == "sidecar":
             embed_block["url"] = os.getenv("CERID_SIDECAR_URL", "http://localhost:8889")
+
+    # Its own named field, never folded into ``degraded``: /health can already
+    # read degraded for an unrelated reason, and a config disagreement has to
+    # stay visible on its own. ``None`` means the configured model, the served
+    # model and the stored vector space agree.
+    try:
+        from core.utils.embeddings import embed_config_mismatch
+        embed_block["config_mismatch"] = embed_config_mismatch()
+    except Exception as exc:  # noqa: BLE001 — observability fallback
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("core.utils.inference_routing.embed_config_mismatch", exc)
+        embed_block["config_mismatch"] = None
 
     # Reranking ------------------------------------------------------------
     if rerank_provider == "quenchforge":

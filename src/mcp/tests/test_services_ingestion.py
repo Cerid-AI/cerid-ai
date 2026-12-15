@@ -24,6 +24,18 @@ from app.services.ingestion import (
 )
 from errors import StorageLimitExceededError
 
+
+@pytest.fixture(autouse=True)
+def _pinned_serving_embedder(monkeypatch):
+    """Chunk writes are refused unless nomic serves; the code default is not nomic."""
+    import config as _config
+    from core.utils import embeddings as _emb
+
+    monkeypatch.setattr(_config, "EMBEDDING_MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    _emb._reset_serving_version_cache_for_testing()
+    yield
+    _emb._reset_serving_version_cache_for_testing()
+
 # ---------------------------------------------------------------------------
 # Tests: _content_hash
 # ---------------------------------------------------------------------------
@@ -1541,7 +1553,7 @@ class TestLayoutChunksCarryTheirTitle:
 
         def fake_ef(texts):
             embedded.extend(texts)
-            return [[float(len(t)), 1.0] for t in texts]
+            return [[float(len(t)), 1.0] + [0.0] * 766 for t in texts]
 
         bodies = ["Description\n\n`REFRESH` invalidates cached entries.", "Syntax\n\nREFRESH resource_path"]
         pre_chunked = [{"text": b, "metadata": {"element_type": "MarkdownSection"}} for b in bodies]
@@ -1559,7 +1571,46 @@ class TestLayoutChunksCarryTheirTitle:
         call = next(c for c in collection.upsert.call_args_list if c.kwargs.get("documents"))
         assert all(d.startswith("Source: sql-ref-syntax-aux-cache-refresh.md") for d in call.kwargs["documents"])
         assert embedded == bodies
-        assert call.kwargs["embeddings"] == [[float(len(b)), 1.0] for b in bodies]
+        assert call.kwargs["embeddings"] == [[float(len(b)), 1.0] + [0.0] * 766 for b in bodies]
+
+    @pytest.mark.parametrize("refusal", ["foreign_model", "wrong_width"])
+    @patch("app.services.ingestion.get_redis", return_value=MagicMock())
+    @patch("app.services.ingestion.get_neo4j")
+    @patch("app.services.ingestion.get_chroma")
+    def test_ingest_refuses_a_foreign_embedder_before_upsert(
+        self, mock_chroma, mock_neo4j, mock_redis, refusal, monkeypatch,
+    ):
+        import config as _config
+        from core.utils.embeddings import EmbedderRefused
+
+        collection = MagicMock()
+        mock_chroma.return_value.get_or_create_collection.return_value = collection
+        driver = MagicMock()
+        session = MagicMock()
+        mock_neo4j.return_value = driver
+        driver.session.return_value.__enter__ = MagicMock(return_value=session)
+        driver.session.return_value.__exit__ = MagicMock(return_value=False)
+        session.run.return_value.single.return_value = None
+        width = 768
+        if refusal == "foreign_model":
+            monkeypatch.setattr(_config, "EMBEDDING_MODEL", "Snowflake/snowflake-arctic-embed-m-v1.5")
+        else:
+            width = 384
+
+        def fake_ef(texts):
+            return [[0.5] * width for _ in texts]
+
+        pre_chunked = [{"text": "Description\n\nbody text", "metadata": {"element_type": "MarkdownSection"}}]
+        with patch("app.services.ingestion.graph") as mock_graph, \
+                patch("core.utils.embeddings.get_embedding_function", return_value=fake_ef):
+            mock_graph.find_artifact_by_filename.return_value = None
+            with pytest.raises(EmbedderRefused):
+                ingest_content(
+                    "Description body text", domain="coding",
+                    metadata={"filename": "refusal.md"}, pre_chunked=pre_chunked,
+                )
+
+        collection.upsert.assert_not_called()
 
     @patch("app.services.ingestion.get_redis", return_value=MagicMock())
     @patch("app.services.ingestion.get_neo4j")
@@ -1598,7 +1649,7 @@ class TestLayoutChunksCarryTheirTitle:
 
         def fake_ef(texts):
             embedded.extend(texts)
-            return [[1.0, float(len(t))] for t in texts]
+            return [[1.0, float(len(t))] + [0.0] * 766 for t in texts]
 
         pre_chunked = [
             {"text": "Streams\n\nStreams are high-level async primitives.", "metadata": {"element_type": "MarkdownSection"}},
@@ -1615,7 +1666,7 @@ class TestLayoutChunksCarryTheirTitle:
         kwargs = collection.upsert.call_args.kwargs
         assert kwargs["documents"][0].startswith("Source: streams.md | Domain: coding\n\n")
         assert embedded == [pre_chunked[0]["text"]]
-        assert kwargs["embeddings"] == [[1.0, float(len(pre_chunked[0]["text"]))]]
+        assert kwargs["embeddings"] == [[1.0, float(len(pre_chunked[0]["text"]))] + [0.0] * 766]
 
 
 # Real Markdown through the real layout parser. The frontmatter document also
@@ -1659,6 +1710,20 @@ def _artifact_titles(mock_graph):
     return titles
 
 
+def _assert_layout_embed_marker(metadatas, title):
+    """The embed marker records the title; it is not part of the embedded text."""
+    from app.startup.invariants import EMBED_FORM, EMBED_FORM_BODY, EMBED_FORM_TITLE, EMBED_TITLE
+
+    assert metadatas
+    for meta in metadatas:
+        if title:
+            assert meta[EMBED_FORM] == EMBED_FORM_TITLE
+            assert meta[EMBED_TITLE] == title
+        else:
+            assert meta[EMBED_FORM] == EMBED_FORM_BODY
+            assert EMBED_TITLE not in meta
+
+
 class TestLayoutChunksEmbedTheirDocumentTitle:
     """Ruling D1 (audit F125): a layout chunk embeds ``<title>\\n\\n<body>``, the
     title being the frontmatter ``title``, else the first ``#`` heading, else
@@ -1682,7 +1747,7 @@ class TestLayoutChunksEmbedTheirDocumentTitle:
 
         def fake_ef(texts):
             embedded.extend(texts)
-            return [[float(len(t)), 1.0] for t in texts]
+            return [[float(len(t)), 1.0] + [0.0] * 766 for t in texts]
 
         chunks = _layout_chunks(tmp_path, filename, text)
         bodies = [c["text"] for c in chunks if c["metadata"].get("element_type") == "MarkdownSection"]
@@ -1699,6 +1764,7 @@ class TestLayoutChunksEmbedTheirDocumentTitle:
         assert call.kwargs["documents"] == [f"Source: {filename} | Domain: {domain}\n\n{b}" for b in bodies]
         assert embedded == [f"{title}\n\n{b}" if title else b for b in bodies]
         assert _artifact_titles(mock_graph) == ([title] if title else [])
+        _assert_layout_embed_marker(call.kwargs["metadatas"], title)
 
     @pytest.mark.parametrize(("filename", "domain", "text", "title"), _TITLED_DOCS)
     @patch("utils.query_cache.invalidate_query_caches_threaded")
@@ -1717,7 +1783,7 @@ class TestLayoutChunksEmbedTheirDocumentTitle:
 
         def fake_ef(texts):
             embedded.extend(texts)
-            return [[1.0, float(len(t))] for t in texts]
+            return [[1.0, float(len(t))] + [0.0] * 766 for t in texts]
 
         chunks = _layout_chunks(tmp_path, filename, text)
         bodies = [c["text"] for c in chunks if c["metadata"].get("element_type") == "MarkdownSection"]
@@ -1734,6 +1800,7 @@ class TestLayoutChunksEmbedTheirDocumentTitle:
         assert kwargs["documents"] == [f"Source: {filename} | Domain: {domain}\n\n{b}" for b in bodies]
         assert embedded == [f"{title}\n\n{b}" if title else b for b in bodies]
         assert _artifact_titles(mock_graph) == ([title] if title else [])
+        _assert_layout_embed_marker(kwargs["metadatas"], title)
 
 
 @pytest.mark.parametrize(("raw", "title"), [

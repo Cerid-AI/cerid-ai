@@ -37,6 +37,7 @@ import { useForgetItemsFlow } from "@/hooks/use-forget-items-flow"
 import { documentSubjects, groupByDocument, useForgetSelection } from "@/hooks/use-forget-selection"
 import { fetchAllArtifacts, fetchAllTags, queryKB, uploadFile, recategorizeArtifact, updateArtifactTags, reIngestArtifact } from "@/lib/api"
 import type { TagsPage } from "@/lib/api"
+import { ARTIFACTS_QUERY_KEY, invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import { notifyError } from "@/lib/query-client"
 import { useKBInjection } from "@/contexts/kb-injection-context"
 import { useNavigation } from "@/contexts/navigation-context"
@@ -273,7 +274,7 @@ export function KnowledgePane() {
       setUploadStatus("success")
       setUploadMessage(`${result.filename} ingested (${result.chunks} chunks)`)
       addToIngestionLog(result.filename ?? file.name, "success")
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] })
+      invalidateKnowledgeCounts(queryClient)
       setTimeout(() => setUploadStatus("idle"), UPLOAD_STATUS_RESET_MS)
     } catch (err) {
       setUploadStatus("error")
@@ -335,7 +336,7 @@ export function KnowledgePane() {
         setUploadStatus(succeeded > 0 ? "success" : "error")
         setUploadMessage(`${succeeded} succeeded, ${failed} failed`)
       }
-      queryClient.invalidateQueries({ queryKey: ["artifacts"] })
+      invalidateKnowledgeCounts(queryClient)
       // Keep dialog visible briefly so user sees final statuses, then dismiss
       setTimeout(() => {
         setPendingFiles([])
@@ -362,7 +363,7 @@ export function KnowledgePane() {
     error: browseErrorDetail,
     refetch: refetchArtifacts,
   } = useQuery({
-    queryKey: ["artifacts", activeDomain ?? "all", taxonomyFilter.subCategory ?? "all", activeTag ?? "all"],
+    queryKey: [...ARTIFACTS_QUERY_KEY, activeDomain ?? "all", taxonomyFilter.subCategory ?? "all", activeTag ?? "all"],
     // WB-24: page through the backend via offset instead of a single
     // hardcoded limit=200 fetch, which silently capped the Library pane and
     // made "Showing 200 of 200" a lie whenever more than 200 existed.
@@ -602,9 +603,19 @@ export function KnowledgePane() {
   // leaving the count derived from the post-filter array. Name it when it
   // disagrees, so the difference between what is shown and what the library
   // holds has a stated reason instead of looking like loss.
+  //
+  // libraryTotal is GET /artifacts X-Total-Count for the current domain,
+  // subcategory, and tag (human-named rows that belong to a domain, excluding
+  // forgotten ones). totalCount is that page after the source and date
+  // filters. The header's artifact-node count is a third population.
   const libraryTotal = artifactsResult?.total ?? 0
   const libraryNote =
-    !activeSearch && libraryTotal > totalCount ? ` · ${libraryTotal} in the library` : ""
+    !activeSearch && libraryTotal > totalCount
+      ? ` · ${libraryTotal} in the library (backend total for this domain, subcategory, and tag)`
+      : ""
+  const countTitle = activeSearch
+    ? "Matches in the current search window. Not the count of every artifact node."
+    : "On screen: rows after the source and date filters, of the rows loaded for this view. The library total is the backend count for this domain, subcategory, and tag, excluding machine-named and forgotten artifacts. The header counts every artifact node."
   const showingLabel = activeSearch
     ? `Showing ${totalCount}${searchWindowFull ? "+" : ""} results${scopeLabel}`
     : `Showing ${paginatedResults.length} of ${totalCount} artifacts${scopeLabel}${libraryNote}`
@@ -657,7 +668,7 @@ export function KnowledgePane() {
             }}
           />
         </div>
-        <p className="text-xs text-muted-foreground">
+        <p className="text-xs text-muted-foreground" title={countTitle}>
           {activeSearch
             ? `${results.length}${searchWindowFull ? "+" : ""} results for "${activeSearch}"`
             : showingLabel}
@@ -1092,7 +1103,7 @@ export function KnowledgePane() {
                   >
                     Load more
                   </Button>
-                  <span className="text-label-xs text-muted-foreground">
+                  <span className="text-label-xs text-muted-foreground" title={countTitle}>
                     {showingLabel}
                   </span>
                 </div>

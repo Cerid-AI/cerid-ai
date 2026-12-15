@@ -195,16 +195,18 @@ class TestRun:
         # Domain correction goes through the one helper that moves chunks.
         assert world.calls.recategorize == [(_AID, "projects", "home", json.dumps(["tools", "shopping"]))]
         assert world.calls.taxonomy == []  # recategorize already wrote the taxonomy
-        # Display title derived from the note's first line, flagged as derived.
+        # Display title derived from the note's first line. The title_derived
+        # flag is not stamped; nothing read it.
         props = {k: v for _, p in world.calls.props for k, v in p.items()}
         assert props["filename"] == "Buy a new drill"
-        assert props["title_derived"] == "true"
+        assert "title_derived" not in props
         assert props["quick_capture_enriched_at"]
         # Chunk metadata in the destination collection carries the same fields.
         dest = world.chroma.collections[config.collection_name("projects")]
         assert dest.updates, "chunk metadata was not updated in the destination collection"
         meta = dest.updates[-1]["metadatas"][0]
         assert meta["filename"] == "Buy a new drill"
+        assert "title_derived" not in meta
         assert meta["metadata_mode"] == "enriched"
         assert meta["sub_category"] == "home"
         # The FAB learns the final title from the agent event.

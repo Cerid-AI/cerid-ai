@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -172,6 +173,40 @@ def test_patch_preferences_merges(client: TestClient):
     prefs = resp.json()["preferences"]
     assert prefs["theme"] == "dark"
     assert prefs["fontSize"] == 14
+
+
+def test_patch_preferences_503_when_sync_dir_not_writable(client: TestClient):
+    """A PermissionError from the sync write is a 503, not an unhandled 500."""
+    with patch(
+        "app.routers.user_state.write_preferences_with_retry",
+        new=AsyncMock(side_effect=PermissionError(errno.EACCES, "Permission denied")),
+    ):
+        resp = client.patch("/user-state/preferences", json={"theme": "dark"})
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail == (
+        "UI preferences were not saved: the sync directory is not writable "
+        "by the server. Fix ownership or permissions of the sync folder."
+    )
+    assert "Traceback" not in resp.text
+    assert "Permission denied" not in detail
+
+
+def test_patch_preferences_503_keeps_dropbox_lock_message(client: TestClient):
+    """EDEADLK exhaustion still reports the Dropbox lock, not the permissions message."""
+    with patch(
+        "app.routers.user_state.write_preferences_with_retry",
+        new=AsyncMock(return_value=False),
+    ):
+        resp = client.patch("/user-state/preferences", json={"theme": "dark"})
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == (
+        "UI preferences were not saved to cloud sync — another "
+        "process (likely Dropbox) held the file lock. Retry in a "
+        "moment or pause Dropbox briefly."
+    )
 
 
 # -- Summary includes conversation IDs ---------------------------------------

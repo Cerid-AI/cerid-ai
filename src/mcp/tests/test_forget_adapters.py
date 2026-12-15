@@ -29,7 +29,7 @@ def _chroma_with(rows):
 
 def test_purge_order_is_derived_first_record_last():
     builtin = [
-        "artifacts", "chunks", "verified_memories", "transcripts", "verification_report_graph",
+        "artifacts", "chunks", "verified_memories", "protected_spans", "transcripts", "verification_report_graph",
         "redis_conversation_keys", "sync_file", "conversation_node",
     ]
     # A build may register its own stores at boot; they come after these and

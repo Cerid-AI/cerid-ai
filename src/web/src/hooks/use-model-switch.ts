@@ -6,6 +6,7 @@ import { buildSwitchOptions } from "@/lib/model-router"
 import { compressConversation, summarizeConversation } from "@/lib/api"
 import { estimateTokenCount, uuid } from "@/lib/utils"
 import { MODELS } from "@/lib/types"
+import type { PrivateCloudGate } from "@/hooks/use-private-cloud-gate"
 import type { ChatMessage, ModelOption, ModelSwitchOptions, SwitchStrategy } from "@/lib/types"
 
 interface UseModelSwitchOptions {
@@ -14,6 +15,10 @@ interface UseModelSwitchOptions {
   onModelChange: (modelId: string) => void
   onReplaceMessages: (messages: ChatMessage[]) => void
   onClearMessages: () => void
+  /** Private Mode gate shared with the chat send; absent, summaries are not gated. */
+  cloudGate?: PrivateCloudGate
+  /** Server enable_context_compression. Defaults on. Off skips the auto compress. */
+  contextCompression?: boolean
 }
 
 export function useModelSwitch({
@@ -22,6 +27,8 @@ export function useModelSwitch({
   onModelChange,
   onReplaceMessages,
   onClearMessages,
+  cloudGate,
+  contextCompression,
 }: UseModelSwitchOptions) {
   const [pendingSwitch, setPendingSwitch] = useState<ModelSwitchOptions | null>(null)
   const [isSummarizing, setIsSummarizing] = useState(false)
@@ -41,7 +48,7 @@ export function useModelSwitch({
       if (opts?.autoRouted) {
         const historyTokens = messages.reduce((sum, m) => sum + estimateTokenCount(m.content), 0)
         const threshold = Math.floor(targetModel.effectiveContextWindow * 0.7)
-        if (historyTokens > threshold) {
+        if (historyTokens > threshold && contextCompression !== false) {
           compressConversation(
             messages.map((m) => ({ role: m.role, content: m.content })),
             threshold,
@@ -69,7 +76,7 @@ export function useModelSwitch({
       const options = buildSwitchOptions(targetModel, currentModel, messages)
       setPendingSwitch(options)
     },
-    [currentModel, messages, onModelChange, onReplaceMessages],
+    [currentModel, messages, onModelChange, onReplaceMessages, contextCompression],
   )
 
   const executeSwitch = useCallback(
@@ -84,6 +91,15 @@ export function useModelSwitch({
           break
 
         case "summarize": {
+          // Private Mode: the history goes to the current model to be
+          // summarized, so a cloud model asks first. Cancel leaves the switch
+          // dialog open and sends nothing.
+          let summarizer = currentModel.id
+          if (cloudGate) {
+            const confirmed = await cloudGate.confirm(currentModel.id)
+            if (confirmed === null) return
+            summarizer = confirmed
+          }
           setIsSummarizing(true)
           try {
             // Abort if summarization takes >20s — don't leave user stuck
@@ -91,7 +107,7 @@ export function useModelSwitch({
             const timer = setTimeout(() => controller.abort(), 20_000)
             const summary = await summarizeConversation(
               messages.map((m) => ({ role: m.role, content: m.content })),
-              currentModel.id,
+              summarizer,
               controller.signal,
             )
             clearTimeout(timer)
@@ -121,7 +137,7 @@ export function useModelSwitch({
 
       setPendingSwitch(null)
     },
-    [pendingSwitch, currentModel, messages, onModelChange, onReplaceMessages, onClearMessages],
+    [pendingSwitch, currentModel, messages, onModelChange, onReplaceMessages, onClearMessages, cloudGate],
   )
 
   const cancelSwitch = useCallback(() => {

@@ -143,12 +143,14 @@ def sweep_test_residue(
 
         if residue_entities:
             try:
+                from app.db.neo4j.facts import delete_entities_cascading_facts
+
                 with neo4j.session() as session:
-                    session.run(
-                        "UNWIND $ids AS cid "
-                        "MATCH (e:Entity {canonical_id: cid}) "
-                        "DETACH DELETE e",
-                        ids=[str(r["canonical_id"]) for r in residue_entities],
+                    # Same statement deletes facts that would otherwise lose
+                    # their only HAS_FACT when the entity is DETACH DELETEd.
+                    delete_entities_cascading_facts(
+                        session,
+                        [str(r["canonical_id"]) for r in residue_entities],
                     )
                 entities_purged = len(residue_entities)
             except Exception as exc:  # noqa: BLE001 — entity purge failure is reported, not raised

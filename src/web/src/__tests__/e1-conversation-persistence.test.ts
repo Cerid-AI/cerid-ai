@@ -68,6 +68,9 @@ describe("useConversations delete durability (E1 CR-092)", () => {
       act(() => {
         id = first.result.current.create(MODEL)
       })
+      act(() => {
+        first.result.current.addMessage(id, { id: "m1", role: "user", content: "kept", timestamp: 1 })
+      })
       await vi.waitFor(() => {
         expect(api.syncConversation).toHaveBeenCalled()
       })
@@ -103,6 +106,9 @@ describe("useConversations delete durability (E1 CR-092)", () => {
     act(() => {
       id = first.result.current.create(MODEL)
     })
+    act(() => {
+      first.result.current.addMessage(id, { id: "m1", role: "user", content: "kept", timestamp: 1 })
+    })
     await vi.waitFor(() => {
       expect(first.result.current.conversations.some((c) => c.id === id)).toBe(true)
     })
@@ -134,6 +140,9 @@ describe("useConversations persistence coordinator (E1 CR-060/083/101/110/061)",
     const { result } = renderHook(() => useConversations())
     let id!: string
     act(() => { id = result.current.create(MODEL) })
+    act(() => {
+      result.current.addMessage(id, { id: "m1", role: "user", content: "hi", timestamp: 1 })
+    })
     vi.mocked(api.syncConversation).mockClear()
 
     act(() => { result.current.archive(id) })
@@ -185,7 +194,13 @@ describe("useConversations persistence coordinator (E1 CR-060/083/101/110/061)",
     const { result } = renderHook(() => useConversations())
     let a!: string, b!: string
     act(() => { a = result.current.create(MODEL) })
+    act(() => {
+      result.current.addMessage(a, { id: "a1", role: "user", content: "a", timestamp: 1 })
+    })
     act(() => { b = result.current.create(MODEL) })
+    act(() => {
+      result.current.addMessage(b, { id: "b1", role: "user", content: "b", timestamp: 2 })
+    })
     vi.mocked(api.syncConversation).mockClear()
 
     // Two debounced upserts within the same window — the old single-slot ref
@@ -204,9 +219,12 @@ describe("useConversations persistence coordinator (E1 CR-060/083/101/110/061)",
     const { result } = renderHook(() => useConversations())
     let a!: string, b!: string
     act(() => { a = result.current.create(MODEL) })
-    act(() => { b = result.current.create(MODEL) })
     act(() => {
       result.current.addMessage(a, { id: "a1", role: "assistant", content: "", timestamp: 1 })
+    })
+    act(() => { b = result.current.create(MODEL) })
+    act(() => {
+      result.current.addMessage(b, { id: "b1", role: "user", content: "b", timestamp: 2 })
     })
 
     // Streaming update on A schedules a debounced localStorage write whose

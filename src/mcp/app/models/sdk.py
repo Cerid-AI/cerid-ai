@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.lineage.current import AS_OF_DESCRIPTION, AS_OF_PATTERN
 
@@ -172,6 +172,14 @@ class SDKHealthResponse(_SDKBase):
     version: str = Field(description="API version string")
     services: dict[str, str] = Field(description="Per-service connectivity status")
     features: dict[str, bool] = Field(default_factory=dict, description="Consumer-relevant feature toggles")
+    embedding_vector_space: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The embedding vector-space verdict the root /health carries: status (ok, mismatch, "
+            "unverified or pending), checked_at, sample counts, max_fraction, and per-collection "
+            "reports under mismatched and collections (collection name and numbers only)."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +284,69 @@ class SDKMemoryRecallResponse(_SDKBase):
         default=False,
         description="True when recall failed and the empty list is an outage, not an empty memory",
     )
+
+
+class SDKIngestRequest(BaseModel):
+    """Body for ``POST /sdk/v1/ingest``.
+
+    ``permanode_id`` is privileged. Only ``X-Client-ID: cerid-anneal`` is
+    forwarded to ``ingest_content``, and with it ``sensitivity``,
+    ``decision``, and ``reason``. Any other caller, and a copy inside
+    ``metadata``, is dropped. The decision gate lives in ``ingest_content``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    content: str = ""
+    domain: str = ""
+    tags: Any = ""
+    metadata: dict[str, Any] | None = None
+    permanode_id: str | None = None
+    sensitivity: str | None = None
+    decision: str | None = None
+    reason: str | None = None
+
+
+class SDKReferenceRequest(BaseModel):
+    """Body for ``POST /sdk/v1/artifacts/{artifact_id}/reference``.
+
+    ``reference_state`` is ``gone``. ``claim_id`` is the Steward claim id.
+    ``cited_at`` is the ISO-8601 time; omitted, the server records the time
+    it accepted the citation.
+    """
+
+    reference_state: Literal["gone"]
+    claim_id: str = Field(min_length=1, max_length=64)
+    cited_at: str | None = None
+
+    @field_validator("claim_id", mode="before")
+    @classmethod
+    def _claim_id_text(cls, value: Any) -> Any:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("claim_id must be a string")
+        if isinstance(value, int):
+            return str(value)
+        return value
+
+    @field_validator("cited_at")
+    @classmethod
+    def _cited_at_iso(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        from datetime import datetime
+
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+
+class SDKReferenceResponse(_SDKBase):
+    """Response from ``POST /sdk/v1/artifacts/{artifact_id}/reference``."""
+
+    artifact_id: str = ""
+    reference_state: Literal["current", "gone"] = "gone"
+    claim_id: str = ""
+    cited_at: str = ""
+    permanode_id: str = ""
 
 
 class SDKDeleteArtifactResponse(_SDKBase):

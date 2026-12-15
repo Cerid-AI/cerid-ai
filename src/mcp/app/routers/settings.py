@@ -5,19 +5,30 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
 import re
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 import config
 import config.features as features_mod
 from app.deps import get_redis
-from app.services.private_mode import PRIVATE_MODE_KEY, get_private_mode_level
+from app.services.private_mode import (
+    PRIVATE_MODE_KEY,
+    get_private_mode_level,
+    l4_sessions_key,
+    level_key,
+    operator_floor_above,
+)
 from core.utils.swallowed import log_swallowed_error
 from core.utils.version import get_version
 from utils.encryption import get_encryptor
@@ -35,11 +46,41 @@ class WipePrivateSessionResponse(BaseModel):
 
 class ResetPrivateModeResponse(BaseModel):
     level: int
+    operator_floor: int | None = None
 
 
 class UpdateSettingsEndpointResponse(BaseModel):
     status: str
     updated: Any
+
+
+class RestoreSettingsDocumentRequest(BaseModel):
+    """A server-signed snapshot of user/settings.json, plus in-memory values.
+
+    ``document`` is written as the whole file, including its ``updated_at``,
+    only when ``signature`` is the HMAC this process issued for that
+    document and ``issued_at``. ``memory`` is applied to this process only,
+    so a value that was never saved is not added to the file.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document: dict[str, Any] = Field(default_factory=dict)
+    memory: dict[str, Any] = Field(default_factory=dict)
+    issued_at: str
+    signature: str
+
+
+class RestoreSettingsDocumentResponse(BaseModel):
+    restored: bool
+
+
+class SettingsSnapshotResponse(BaseModel):
+    """Persisted settings document and the signature that can put it back."""
+
+    document: dict[str, Any]
+    issued_at: str
+    signature: str
 
 
 class SetTierResponse(BaseModel):
@@ -49,6 +90,7 @@ class SetTierResponse(BaseModel):
 
 class SetPrivateModeResponse(BaseModel):
     level: Any
+    operator_floor: int | None = None
 
 
 class GetSettingsEndpointResponse(BaseModel):
@@ -92,7 +134,6 @@ class GetSettingsEndpointResponse(BaseModel):
     rerank_llm_weight: Any
     rerank_original_weight: Any
     pack_relevance_weight: Any
-    sensitive_domain_retrieval: Any
     temporal_half_life_days: Any
     temporal_recency_weight: Any
     enable_contextual_chunks: Any
@@ -232,13 +273,6 @@ class SettingsUpdateRequest(BaseModel):
         None, ge=0.0, le=2.0,
         description="Knowledge-pack down-weight multiplier (Slice 7.2). <1.0 makes "
                     "personal data win ties; 1.0 = neutral. Advanced / SERVER scope.",
-    )
-    sensitive_domain_retrieval: bool | None = Field(
-        None,
-        description=(
-            "Opt-in to surface sensitive-domain content (iMessage/'messages') "
-            "in retrieval. Orthogonal to private_mode — defaults OFF (Task 1.2e)."
-        ),
     )
     # Advanced RAG pipeline toggles
     enable_contextual_chunks: bool | None = Field(
@@ -447,7 +481,6 @@ SYNCED_SETTING_KEYS = frozenset({
     "rerank_llm_weight",
     "rerank_original_weight",
     "pack_relevance_weight",
-    "sensitive_domain_retrieval",
     "enable_contextual_chunks",
     "enable_adaptive_retrieval",
     "adaptive_retrieval_light_top_k",
@@ -529,7 +562,6 @@ async def get_settings_endpoint():
         "rerank_llm_weight": config.RERANK_LLM_WEIGHT,
         "rerank_original_weight": config.RERANK_ORIGINAL_WEIGHT,
         "pack_relevance_weight": config.PACK_RELEVANCE_WEIGHT,
-        "sensitive_domain_retrieval": config.settings.SENSITIVE_DOMAIN_RETRIEVAL_ENABLED,
         "temporal_half_life_days": config.TEMPORAL_HALF_LIFE_DAYS,
         "temporal_recency_weight": config.TEMPORAL_RECENCY_WEIGHT,
         # Advanced RAG pipeline (read-write)
@@ -673,16 +705,6 @@ def apply_settings_update(req: SettingsUpdateRequest) -> dict[str, str | bool | 
     if req.pack_relevance_weight is not None:
         config.PACK_RELEVANCE_WEIGHT = req.pack_relevance_weight  # type: ignore[assignment]
         updated["pack_relevance_weight"] = req.pack_relevance_weight
-
-    if req.sensitive_domain_retrieval is not None:
-        # utils.domain_privacy.sensitive_domains_opted_in() — the sole retrieval
-        # reader — resolves this through ``config.settings``, a different module
-        # object from the ``config`` package namespace ``from config.settings
-        # import *`` populated. Writing only the package plane returned 200 and
-        # left iMessage retrieval exactly as hidden as before.
-        config.SENSITIVE_DOMAIN_RETRIEVAL_ENABLED = req.sensitive_domain_retrieval  # type: ignore[assignment]
-        config.settings.SENSITIVE_DOMAIN_RETRIEVAL_ENABLED = req.sensitive_domain_retrieval
-        updated["sensitive_domain_retrieval"] = req.sensitive_domain_retrieval
 
     # Advanced RAG pipeline — boolean toggles via set_toggle(), numeric params
     # via direct dual-mutation (not in FEATURE_TOGGLES registry).
@@ -965,10 +987,9 @@ async def update_settings_endpoint(
     # Audit P1-11: macOS advisory lock collisions with Dropbox surface as
     # OSError(EDEADLK). Retry briefly (3x, 100/200/400ms) before giving up
     # so a transient lock does not silently drop the user's settings write.
-    # WB-36: write_settings_with_retry's bool return was discarded, so a
-    # False (write never landed) still reported status:success — mirrors the
-    # fix already applied to the same helper contract in
-    # app/routers/user_state.py's save_preferences.
+    # WB-36: a False return (write never landed) must not report success.
+    # await_sync_write_or_503 keeps that EDEADLK detail, and maps any other
+    # OSError (permission denied, disk full) to a 503 with a short reason.
     synced = {k: v for k, v in updated.items() if k in SYNCED_SETTING_KEYS}
     host = {k: v for k, v in updated.items() if k in HOST_SETTING_KEYS}
 
@@ -985,19 +1006,159 @@ async def update_settings_endpoint(
 
     if synced and config.SYNC_DIR:
         from app.sync.user_state import write_settings_with_retry
-        ok = await write_settings_with_retry(config.SYNC_DIR, synced)
-        if not ok:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Settings were not saved to cloud sync — another process "
-                    "(likely Dropbox) held the file lock. Try again or pause "
-                    "Dropbox briefly."
-                ),
-            )
+        from app.sync.write_result import await_sync_write_or_503
+
+        # EDEADLK (raised or retries exhausted) keeps the Dropbox message;
+        # any other OSError is logged and returned as a short 503.
+        await await_sync_write_or_503(
+            write_settings_with_retry(config.SYNC_DIR, synced),
+            edeadlk_detail=(
+                "Settings were not saved to cloud sync — another process "
+                "(likely Dropbox) held the file lock. Try again or pause "
+                "Dropbox briefly."
+            ),
+            os_error_detail=(
+                "Settings were not saved: the sync directory is not writable "
+                "by the server. Fix ownership or permissions of the sync folder."
+            ),
+        )
 
     logger.info(f"Settings updated: {updated}")
     return {"status": "success", "updated": updated}
+
+
+# Key for settings snapshots. Drawn once when this process loads the router
+# (startup). A literal, a file, or a log line would let any caller mint a
+# restore body. Do not log it, return it, or write it anywhere.
+_SNAPSHOT_SECRET = secrets.token_bytes(32)
+_SNAPSHOT_MAX_AGE = timedelta(minutes=15)
+_SETTINGS_DOCUMENT_STAMP_KEYS = frozenset({"updated_at", "machine_id"})
+
+
+def _canonical_snapshot(document: dict[str, Any], issued_at: str) -> bytes:
+    """Canonical JSON of the document together with the time it was signed.
+
+    Key order and whitespace are not part of the signed bytes, so a client
+    can reserialize the snapshot and still restore it.
+    """
+    return json.dumps(
+        {"document": document, "issued_at": issued_at},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _sign_settings_snapshot(document: dict[str, Any], issued_at: str) -> str:
+    """HMAC-SHA256 hex digest. The key stays in this process."""
+    return hmac.new(
+        _SNAPSHOT_SECRET,
+        _canonical_snapshot(document, issued_at),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _snapshot_signature_matches(document: dict[str, Any], issued_at: str, signature: str) -> bool:
+    if not isinstance(signature, str) or not isinstance(issued_at, str):
+        return False
+    try:
+        expected = _sign_settings_snapshot(document, issued_at)
+    except (TypeError, ValueError):
+        return False
+    if len(signature) != len(expected):
+        return False
+    try:
+        return hmac.compare_digest(expected, signature)
+    except (TypeError, ValueError):
+        return False
+
+
+def _snapshot_issued_at(issued_at: str) -> datetime | None:
+    try:
+        issued = datetime.fromisoformat(issued_at)
+    except ValueError:
+        return None
+    if issued.tzinfo is None:
+        return None
+    return issued.astimezone(timezone.utc)
+
+
+def _unknown_document_key(document: dict[str, Any]) -> str | None:
+    """A key restore may persist: a settings field, updated_at, or machine_id."""
+    allowed = frozenset(SettingsUpdateRequest.model_fields) | _SETTINGS_DOCUMENT_STAMP_KEYS
+    unknown = sorted(key for key in document if key not in allowed)
+    if unknown:
+        return unknown[0]
+    return None
+
+
+@router.get("/settings/snapshot", response_model=SettingsSnapshotResponse)
+async def snapshot_settings_document():
+    """Return the persisted settings document and a signature that can restore it.
+
+    The signature is an HMAC over the canonical JSON of that document and
+    an issued-at time. Restore refuses a snapshot older than 15 minutes.
+    """
+    if not config.SYNC_DIR:
+        raise HTTPException(status_code=412, detail="Sync directory not configured")
+    from app.sync.user_state import read_settings
+
+    document = read_settings(config.SYNC_DIR)
+    issued_at = datetime.now(timezone.utc).isoformat()
+    return {
+        "document": document,
+        "issued_at": issued_at,
+        "signature": _sign_settings_snapshot(document, issued_at),
+    }
+
+
+@router.post("/settings/restore", response_model=RestoreSettingsDocumentResponse)
+async def restore_settings_document(req: RestoreSettingsDocumentRequest):
+    """Replace user/settings.json with a snapshot this process signed.
+
+    A normal PATCH cannot choose ``updated_at``, and a no-op PATCH does not
+    move it either. This route can put a snapshot back, including its
+    ``updated_at``, only when the signature matches, the snapshot is at most
+    15 minutes old, and every document key is a settings field or a stamp.
+    """
+    if not _snapshot_signature_matches(req.document, req.issued_at, req.signature):
+        raise HTTPException(status_code=403, detail="Settings snapshot signature is not valid.")
+    issued = _snapshot_issued_at(req.issued_at)
+    if issued is None or datetime.now(timezone.utc) - issued > _SNAPSHOT_MAX_AGE:
+        raise HTTPException(status_code=403, detail="Settings snapshot has expired.")
+    unknown = _unknown_document_key(req.document)
+    if unknown is not None:
+        raise HTTPException(status_code=400, detail=f"Unknown settings document key: {unknown}")
+    if not config.SYNC_DIR:
+        raise HTTPException(status_code=412, detail="Sync directory not configured")
+
+    parsed_memory: SettingsUpdateRequest | None = None
+    if req.memory:
+        try:
+            parsed_memory = SettingsUpdateRequest.model_validate(req.memory)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    from app.sync.user_state import replace_settings_document_with_retry
+    from app.sync.write_result import await_sync_write_or_503
+
+    await await_sync_write_or_503(
+        replace_settings_document_with_retry(config.SYNC_DIR, req.document),
+        edeadlk_detail=(
+            "Settings were not restored to cloud sync — another process "
+            "(likely Dropbox) held the file lock. Try again or pause "
+            "Dropbox briefly."
+        ),
+        os_error_detail=(
+            "Settings were not restored: the sync directory is not writable "
+            "by the server. Fix ownership or permissions of the sync folder."
+        ),
+    )
+    if parsed_memory is not None:
+        apply_settings_update(parsed_memory)
+    logger.info("Restored settings document from a signed snapshot")
+    return {"restored": True}
 
 
 # ── Private mode endpoints ──────────────────────────────────────────────────
@@ -1028,16 +1189,17 @@ _L4_SESSION_TTL_SECONDS = 12 * 60 * 60
 def _register_l4_session(redis: Any, conversation_id: str) -> None:
     """Record that ``conversation_id`` is holding the global flag at L4."""
     redis.zadd(
-        _PRIVATE_MODE_L4_SESSIONS_KEY,
+        l4_sessions_key(),
         {conversation_id: time.time() + _L4_SESSION_TTL_SECONDS},
     )
 
 
 def _release_l4_session(redis: Any, conversation_id: str) -> int:
     """Release ``conversation_id`` and return how many live L4 sessions remain."""
-    redis.zrem(_PRIVATE_MODE_L4_SESSIONS_KEY, conversation_id)
-    redis.zremrangebyscore(_PRIVATE_MODE_L4_SESSIONS_KEY, "-inf", time.time())
-    return int(redis.zcard(_PRIVATE_MODE_L4_SESSIONS_KEY) or 0)
+    key = l4_sessions_key()
+    redis.zrem(key, conversation_id)
+    redis.zremrangebyscore(key, "-inf", time.time())
+    return int(redis.zcard(key) or 0)
 
 
 def _sync_dir() -> str:
@@ -1056,7 +1218,13 @@ async def get_private_mode():
     guard and every server-side ``private_blocks``/``saves_blocked``
     guarantee the same module already protects from a transient Redis blip.
     """
-    return {"level": get_private_mode_level()}
+    body: dict[str, Any] = {"level": get_private_mode_level()}
+    # The operator's floor is named only when it is what is being enforced
+    # over the caller's own (lower) level.
+    floor = operator_floor_above()
+    if floor is not None:
+        body["operator_floor"] = floor
+    return body
 
 
 class PrivateModeRequest(BaseModel):
@@ -1083,7 +1251,7 @@ class PrivateModeRequest(BaseModel):
     )
 
 
-@router.post("/settings/private-mode", response_model=SetPrivateModeResponse)
+@router.post("/settings/private-mode", response_model=SetPrivateModeResponse, response_model_exclude_none=True)
 async def set_private_mode(req: PrivateModeRequest):
     """Set private mode level.
 
@@ -1092,7 +1260,7 @@ async def set_private_mode(req: PrivateModeRequest):
     session-wipe endpoint can scope its flag-clear to the last session out.
     """
     redis = get_redis()
-    redis.set(_PRIVATE_MODE_KEY, str(req.level))
+    redis.set(level_key(), str(req.level))
     session_id = req.session_id or req.conversation_id
     if session_id:
         session_key = f"{_PRIVATE_MODE_SESSION_PREFIX}{session_id}"
@@ -1103,10 +1271,13 @@ async def set_private_mode(req: PrivateModeRequest):
             redis.delete(session_key)
             _release_l4_session(redis, session_id)
     logger.info("Private mode set to level %d", req.level)
-    return {"level": req.level}
+    # Reply with what is enforced (the higher of the user's level and the
+    # operator's floor), the same value GET and the gates use.
+    floor = operator_floor_above(req.level)
+    return {"level": get_private_mode_level(), "operator_floor": floor}
 
 
-@router.delete("/settings/private-mode", response_model=ResetPrivateModeResponse)
+@router.delete("/settings/private-mode", response_model=ResetPrivateModeResponse, response_model_exclude_none=True)
 async def reset_private_mode():
     """Reset private mode to level 0 (disabled).
 
@@ -1115,12 +1286,12 @@ async def reset_private_mode():
     env level on restart, contradicting the runtime off choice.
     """
     redis = get_redis()
-    redis.set(_PRIVATE_MODE_KEY, "0")
+    redis.set(level_key(), "0")
     # The explicit off switch is authoritative: drop every L4 registration so a
     # later beacon from a since-closed tab cannot re-assert a live session.
-    redis.delete(_PRIVATE_MODE_L4_SESSIONS_KEY)
+    redis.delete(l4_sessions_key())
     logger.info("Private mode reset to 0")
-    return {"level": 0}
+    return {"level": get_private_mode_level(), "operator_floor": operator_floor_above(0)}
 
 
 class SessionWipeRequest(BaseModel):
@@ -1221,7 +1392,7 @@ async def wipe_private_session(
     if remaining_l4_sessions:
         level_after = get_private_mode_level()
     else:
-        redis.set(_PRIVATE_MODE_KEY, "0")
+        redis.set(level_key(), "0")
         level_after = 0
     logger.info(
         "private_mode.l4_session_wiped",

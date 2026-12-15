@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 import { describe, it, expect, vi, beforeEach } from "vitest"
-import { render, screen, fireEvent, waitFor } from "@testing-library/react"
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react"
 import { axe } from "jest-axe"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
@@ -139,24 +139,66 @@ describe("DemoQueriesPanel", () => {
     expect(opts.metadataFilter).toEqual({ pack_id: "irs-publications-curated" })
   })
 
-  it("renders source attribution (filename + relevance bar) under the answer (F-06-02)", async () => {
+  it("renders source attribution (filename + relevance bar) under the excerpt (F-06-02)", async () => {
     renderWithQuery(<DemoQueriesPanel pack={PYTHON_PACK} onComplete={onComplete} />)
     fireEvent.click(screen.getByText("How do I read a file with Python's pathlib?"))
     await waitFor(() => {
       expect(screen.getByText(MOCK_KB_ANSWER)).toBeInTheDocument()
     })
+    // A chunk-only response is a source excerpt, not an answer.
+    expect(screen.getByRole("region", { name: "Source excerpt" })).toBeInTheDocument()
+    expect(screen.queryByText(/^Answer$/)).not.toBeInTheDocument()
     // Filename + relevance must appear so the user can verify provenance.
-    expect(screen.getByText("pathlib_intro.md")).toBeInTheDocument()
+    const source = screen.getByLabelText("Source")
+    expect(within(source).getByText("pathlib_intro.md")).toBeInTheDocument()
     expect(screen.getByRole("progressbar", { name: "Relevance: 0.87 out of 1.00, single source" })).toBeInTheDocument()
     expect(screen.queryByText("87%")).toBeNull()
   })
 
-  it("shows the answer text after a query succeeds", async () => {
+  it("shows a generated answer in the Answer region and keeps the chunk out of it", async () => {
+    const generated = "Use Path.read_text() to read a file as text."
+    const rawChunk = "RAW_CHUNK pathlib.Path is a class that represents filesystem paths on disk."
+    mockQueryKB.mockResolvedValue({
+      answer: generated,
+      results: [{ ...MOCK_TOP_SOURCE, content: rawChunk }],
+      context: rawChunk,
+      total_results: 1,
+      confidence: 0.95,
+    })
     renderWithQuery(<DemoQueriesPanel pack={PYTHON_PACK} onComplete={onComplete} />)
     fireEvent.click(screen.getByText("How do I read a file with Python's pathlib?"))
-    await waitFor(() => {
-      expect(screen.getByText(MOCK_KB_ANSWER)).toBeInTheDocument()
+
+    const region = await screen.findByRole("region", { name: "Answer" })
+    expect(within(region).getByText(generated)).toBeInTheDocument()
+    expect(within(region).queryByText(rawChunk)).not.toBeInTheDocument()
+    expect(screen.queryByText(rawChunk)).not.toBeInTheDocument()
+    const source = screen.getByLabelText("Source for this answer")
+    expect(within(source).getByText("pathlib_intro.md")).toBeInTheDocument()
+    expect(screen.getByRole("progressbar", { name: "Relevance: 0.87 out of 1.00, single source" })).toBeInTheDocument()
+  })
+
+  it("labels a response with no generated answer as a source excerpt", async () => {
+    const rawChunk = "Use `Path.read_text()` to **read** a file."
+    mockQueryKB.mockResolvedValue({
+      answer: "",
+      context: "assembled context that is not an answer",
+      results: [{ ...MOCK_TOP_SOURCE, content: rawChunk }],
+      total_results: 1,
+      confidence: 0.8,
     })
+    renderWithQuery(<DemoQueriesPanel pack={PYTHON_PACK} onComplete={onComplete} />)
+    fireEvent.click(screen.getByText("How do I read a file with Python's pathlib?"))
+
+    const region = await screen.findByRole("region", { name: "Source excerpt" })
+    expect(within(region).getByText("Source excerpt")).toBeInTheDocument()
+    expect(screen.queryByRole("heading", { name: /^answer$/i })).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Answer$/)).not.toBeInTheDocument()
+    // Markdown is rendered; the raw markers are not the passage.
+    expect(within(region).getByText("read").tagName).toBe("STRONG")
+    expect(within(region).getByText("Path.read_text()").tagName).toBe("CODE")
+    expect(screen.queryByText(/\*\*read\*\*/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/assembled context that is not an answer/)).not.toBeInTheDocument()
+    expect(within(screen.getByLabelText("Source")).getByText("pathlib_intro.md")).toBeInTheDocument()
   })
 
   it("shows an error Alert when the query fails", async () => {

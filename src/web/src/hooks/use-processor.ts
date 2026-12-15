@@ -115,9 +115,8 @@ export function useProcessorMutations(): ProcessorMutations {
 // Processor mode / monthly cap mutation (Task 2.5d)
 // ---------------------------------------------------------------------------
 //
-// Reuses the existing PATCH /settings client (`updateSettings`, also used by
-// the Settings → Privacy panel's `sensitive_domain_retrieval` toggle) rather
-// than adding a second settings-PATCH client.
+// Reuses the existing PATCH /settings client (`updateSettings`) rather than
+// adding a second settings-PATCH client.
 
 export interface ProcessorSettingsMutation {
   updateMode: (mode: ProcessorMode) => void

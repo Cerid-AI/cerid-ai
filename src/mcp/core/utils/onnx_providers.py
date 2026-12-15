@@ -16,6 +16,7 @@ Operators may override the preference list via the
 from __future__ import annotations
 
 import logging
+import os
 
 import onnxruntime as ort
 
@@ -78,3 +79,27 @@ def resolve_providers(override: str = "") -> list[str]:
         logger.info("ONNX providers (auto): %s", chosen)
 
     return chosen
+
+
+# A persistent compile cache for CoreML. Without one, ORT compiles the model
+# into the temp directory per process and removes it only when the session is
+# destroyed, so every process that exits hard (a killed test worker, a stopped
+# server) leaves a compiled copy behind: 139,000 of them filled the Studio's
+# disk by 2026-12-12. With a cache, nothing is written to temp and later
+# sessions reuse the compile.
+COREML_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "cerid-ai", "onnx-coreml")
+
+
+def session_providers(
+    override: str = "", coreml_cache_dir: str = COREML_CACHE_DIR
+) -> list[str | tuple[str, dict[str, str]]]:
+    """``resolve_providers`` in the form ``InferenceSession(providers=...)``
+    takes, with CoreML pointed at a persistent ``ModelCacheDirectory``."""
+    providers: list[str | tuple[str, dict[str, str]]] = []
+    for provider in resolve_providers(override):
+        if provider == "CoreMLExecutionProvider":
+            os.makedirs(coreml_cache_dir, exist_ok=True)
+            providers.append((provider, {"ModelCacheDirectory": coreml_cache_dir}))
+        else:
+            providers.append(provider)
+    return providers

@@ -23,6 +23,8 @@ import type { ForgetSubject } from "@/lib/api"
 import { useSettings } from "@/hooks/use-settings"
 import { useDragDrop } from "@/hooks/use-drag-drop"
 import type { UseKBContextReturn } from "@/hooks/use-kb-context"
+import { useQueryClient } from "@tanstack/react-query"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import { uploadFile, fetchKBStats, recallMemories } from "@/lib/api"
 import type { KBStats } from "@/lib/api"
 import type { MemoryRecallResult, KBQueryResult } from "@/lib/types"
@@ -64,6 +66,7 @@ export function KBContextPanel({
   toggleExternal,
 }: KBContextPanelProps) {
   const confidencePct = Math.round(confidence * 100)
+  const queryClient = useQueryClient()
   const { autoInject, toggleAutoInject } = useSettings()
 
   // Memory recall state
@@ -143,10 +146,11 @@ export function KBContextPanel({
       for (const file of files) {
         try {
           await uploadFile(file, { domain: options.domain, categorizeMode: options.categorize_mode })
+          invalidateKnowledgeCounts(queryClient)
         } catch { /* upload errors handled by API toast */ }
       }
     },
-    [pendingFiles],
+    [pendingFiles, queryClient],
   )
 
   return (

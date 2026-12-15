@@ -131,7 +131,6 @@ def test_weekly_schedules_fire_on_their_documented_day():
         "SCHEDULE_COMMUNITY_REFRESH": "Sun",
         "SCHEDULE_MEMORY_CONSOLIDATION": "Sun",
         "SCHEDULE_STALE_DETECTION": "Sun",
-        "SCHEDULE_WIKI_DRIFT_LINT": "Sun",
         "SCHEDULE_ENTITY_MERGE": "Sun",
         "SCHEDULE_MODEL_AUTO_UPDATE": "Mon",
     }

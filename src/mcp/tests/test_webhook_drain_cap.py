@@ -16,6 +16,15 @@ from unittest.mock import patch
 import pytest
 
 
+def _source_still_there(_driver, source_id):
+    """A live Source with no configured domain. The drain files it as general.
+
+    Tests that used to pass ``get_neo4j`` as None now have to present a
+    Source: a missing driver leaves the inbox untouched.
+    """
+    return {"id": source_id, "config": {}, "status": "connected"}
+
+
 class _FakeRedis:
     def __init__(self, inboxes: dict[str, list[str]]):
         self._store = {k: list(v) for k, v in inboxes.items()}
@@ -52,7 +61,8 @@ async def test_webhook_drain_caps_globally_across_keys(monkeypatch):
         return {"artifact_id": "a", "quality_score": 0.9}
 
     with patch("app.scheduler.get_redis", return_value=fake), \
-         patch("app.scheduler.get_neo4j", return_value=None), \
+         patch("app.scheduler.get_neo4j", return_value=object()), \
+         patch("app.db.neo4j.sources.get_source", side_effect=_source_still_there), \
          patch("app.services.ingestion.ingest_content", side_effect=fake_ingest):
         await _run_webhook_drain()
 
@@ -103,7 +113,8 @@ async def test_webhook_drain_processes_entries_concurrently(monkeypatch):
     concurrency_cap = _webhook_drain_semaphore.get()._value
 
     with patch("app.scheduler.get_redis", return_value=fake), \
-         patch("app.scheduler.get_neo4j", return_value=None), \
+         patch("app.scheduler.get_neo4j", return_value=object()), \
+         patch("app.db.neo4j.sources.get_source", side_effect=_source_still_there), \
          patch("app.services.ingestion.ingest_content", side_effect=fake_ingest):
         await _run_webhook_drain()
 
@@ -133,7 +144,8 @@ async def test_webhook_drain_reports_partial_on_mixed_outcomes(monkeypatch):
         return {"artifact_id": "a", "quality_score": 0.9}
 
     with patch("app.scheduler.get_redis", return_value=fake), \
-         patch("app.scheduler.get_neo4j", return_value=None), \
+         patch("app.scheduler.get_neo4j", return_value=object()), \
+         patch("app.db.neo4j.sources.get_source", side_effect=_source_still_there), \
          patch("app.services.ingestion.ingest_content", side_effect=fake_ingest), \
          patch.object(scheduler, "_log_execution", side_effect=fake_log_execution):
         await _run_webhook_drain()
@@ -159,8 +171,52 @@ async def test_webhook_drain_reports_error_when_all_entries_fail(monkeypatch):
         logged.append((job_name, status))
 
     with patch("app.scheduler.get_redis", return_value=fake), \
-         patch("app.scheduler.get_neo4j", return_value=None), \
+         patch("app.scheduler.get_neo4j", return_value=object()), \
+         patch("app.db.neo4j.sources.get_source", side_effect=_source_still_there), \
          patch.object(scheduler, "_log_execution", side_effect=fake_log_execution):
         await _run_webhook_drain()
 
     assert ("webhook_drain", "error") in logged
+
+
+@pytest.mark.asyncio
+async def test_webhook_drain_writes_the_source_config_domain(monkeypatch):
+    """The drain reads config.domain. create_source never sets s.domain.
+
+    A configured inbox webhook must not land in domain_general. An unset
+    config domain still falls back to a top-level property, then general.
+    """
+    import config
+    from app.scheduler import _run_webhook_drain
+
+    entry = json.dumps({"normalized": [{"content": "hello", "title": "t"}]})
+    monkeypatch.setattr(config, "WEBHOOK_DRAIN_MAX_PER_RUN", 5, raising=False)
+
+    async def _drain(source: dict) -> list:
+        fake = _FakeRedis({"cerid:webhook_inbox:src-1": [entry]})
+        seen: list = []
+
+        def fake_ingest(content=None, domain=None, metadata=None):
+            seen.append(domain)
+            return {"artifact_id": "a", "quality_score": 0.9}
+
+        def fake_get_source(_driver, source_id):
+            assert source_id == "src-1"
+            return source
+
+        with patch("app.scheduler.get_redis", return_value=fake), \
+             patch("app.scheduler.get_neo4j", return_value=object()), \
+             patch("app.db.neo4j.sources.get_source", side_effect=fake_get_source), \
+             patch("app.services.ingestion.ingest_content", side_effect=fake_ingest):
+            await _run_webhook_drain()
+        return seen
+
+    assert await _drain(
+        {"id": "src-1", "config": {"domain": "inbox"}, "domain": "general", "status": "connected"},
+    ) == ["inbox"]
+    assert await _drain(
+        {"id": "src-1", "config": {}, "domain": "meetings", "status": "connected"},
+    ) == ["meetings"]
+    assert await _drain(
+        {"id": "src-1", "config": {"domain": ""}, "domain": None, "status": "connected"},
+    ) == ["general"]

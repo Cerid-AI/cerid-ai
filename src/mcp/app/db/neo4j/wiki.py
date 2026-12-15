@@ -61,6 +61,27 @@ def _hidden_domains() -> set[str]:
     parsed = {part.strip() for part in raw.split(",") if part.strip()}
     return parsed or set(CLIENT_INTERNAL_DOMAINS)
 
+def _locked_domains() -> frozenset[str]:
+    """Read-locked domains for this request (key_pii without its grant), as slugs.
+
+    Unlike the WK2 set, ``include_internal`` does not reveal these.
+    """
+    from utils.domain_privacy import locked_read_domains  # noqa: PLC0415
+
+    return locked_read_domains()
+
+
+def _slug(expr: str) -> str:
+    """Cypher for ``utils.domain_privacy.domain_slug``: the folding
+    ``collection_name`` applies, so a lock holds for every spelling."""
+    return f"replace(toLower(trim(coalesce({expr}, ''))), ' ', '_')"
+
+
+def _is_locked(domain: Any, locked: frozenset[str]) -> bool:
+    from utils.domain_privacy import domain_slug  # noqa: PLC0415
+
+    return bool(locked) and domain_slug(domain or "") in locked
+
 # ---------------------------------------------------------------------------
 # Value objects (lightweight dicts; Pydantic models live in the service)
 # ---------------------------------------------------------------------------
@@ -103,10 +124,12 @@ def get_memories_for_entity(
     try:
         with driver.session() as session:
             result = session.run(
-                """
-                MATCH (m:Artifact)-[:MENTIONS]->(e:Entity {canonical_id: $slug})
+                f"""
+                MATCH (m:Artifact)-[:MENTIONS]->(e:Entity {{canonical_id: $slug}})
                 WHERE coalesce(m.archived, false) = false
                   AND m.memory_type IS NOT NULL
+                  AND NOT {_slug('e.primary_domain')} IN $locked
+                  AND NOT {_slug('m.domain')} IN $locked
                 RETURN m.id AS memory_id,
                        m.memory_type AS memory_type,
                        m.summary AS summary,
@@ -117,6 +140,7 @@ def get_memories_for_entity(
                 """,
                 slug=entity_slug,
                 lim=limit,
+                locked=sorted(_locked_domains()),
             )
             return [
                 {
@@ -199,6 +223,9 @@ def list_top_entities(
         )
     if hidden is not None:
         where_clauses.append("NOT e.primary_domain IN $hidden")
+    locked = _locked_domains()
+    if locked:
+        where_clauses.append(f"NOT {_slug('e.primary_domain')} IN $locked")
     where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
     if search_lc:
@@ -234,6 +261,8 @@ def list_top_entities(
     }
     if hidden is not None:
         params["hidden"] = sorted(hidden)
+    if locked:
+        params["locked"] = sorted(locked)
 
     try:
         with driver.session() as session:
@@ -293,6 +322,10 @@ def count_entities(
     if hidden is not None:
         where_clauses.append("NOT e.primary_domain IN $hidden")
         params["hidden"] = sorted(hidden)
+    locked = _locked_domains()
+    if locked:
+        where_clauses.append(f"NOT {_slug('e.primary_domain')} IN $locked")
+        params["locked"] = sorted(locked)
     where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
     try:
@@ -353,6 +386,12 @@ def get_entity(driver: Any, slug: str) -> dict[str, Any] | None:
             if entity_row is None:
                 return None
             entity = dict(entity_row)
+            # A read-locked entity reads as absent; locked neighbours and
+            # sources drop out of the rest of the page.
+            locked = _locked_domains()
+            if _is_locked(entity.get("primary_domain"), locked):
+                return None
+            locked_list = sorted(locked)
 
             # --- 2. Related entities (top-10 co-mentions) --------------------
             # Amendment #1+#2: project has_summary and one_liner per related
@@ -360,11 +399,13 @@ def get_entity(driver: Any, slug: str) -> dict[str, Any] | None:
             # previews without a second fetch.  The projection already touches
             # the other nodes so the extra RETURN aliases add negligible cost.
             related_result = session.run(
-                """
-                MATCH (e:Entity {canonical_id: $slug})
+                f"""
+                MATCH (e:Entity {{canonical_id: $slug}})
                 MATCH (a:Artifact)-[:MENTIONS]->(e)
+                  WHERE NOT {_slug('a.domain')} IN $locked
                 MATCH (a)-[:MENTIONS]->(other:Entity)
                   WHERE other.canonical_id <> $slug
+                    AND NOT {_slug('other.primary_domain')} IN $locked
                 WITH other, count(DISTINCT a) AS co_mention_count
                 ORDER BY co_mention_count DESC
                 LIMIT 10
@@ -377,20 +418,23 @@ def get_entity(driver: Any, slug: str) -> dict[str, Any] | None:
                     left(other.summary, 160)           AS one_liner
                 """,
                 slug=slug,
+                locked=locked_list,
             )
             entity["related"] = [dict(r) for r in related_result]
 
             # --- 3. Source artifacts (with chunk-hash citations) --------------
             artifacts_result = session.run(
-                """
-                MATCH (a:Artifact)-[m:MENTIONS]->(e:Entity {canonical_id: $slug})
+                f"""
+                MATCH (a:Artifact)-[m:MENTIONS]->(e:Entity {{canonical_id: $slug}})
                 WHERE coalesce(a.archived, false) = false
+                  AND NOT {_slug('a.domain')} IN $locked
                 RETURN
                     a.id                              AS artifact_id,
                     a.title                           AS title,
                     coalesce(a.title, a.filename)     AS display_title,
                     a.filename                        AS filename,
                     a.domain                          AS domain,
+                    a.sensitivity                     AS sensitivity,
                     a.source_type                     AS source_type,
                     m.chunk_ids                       AS chunk_ids_json,
                     m.confidence                      AS confidence,
@@ -399,6 +443,7 @@ def get_entity(driver: Any, slug: str) -> dict[str, Any] | None:
                 LIMIT 50
                 """,
                 slug=slug,
+                locked=locked_list,
             )
             source_artifacts = []
             for row in artifacts_result:
@@ -464,6 +509,12 @@ def write_entity_summary(
                     // stamp and stay blocked from the nightly sweep for the
                     // whole backoff window despite being healthy.
                     e.summary_attempted_at = NULL,
+                    e.summary_attempt_reason = NULL,
+                    e.summary_failures     = NULL,
+                    // A fresh summary resolves whatever parked this entity for
+                    // a human.
+                    e.wiki_needs_human_reason = NULL,
+                    e.wiki_needs_human_at     = NULL,
                     // Same for a deferral marker: the refresh this entity was
                     // waiting for has now happened, so it must stop
                     // re-qualifying for the nightly sweep on that flag alone.
@@ -479,7 +530,73 @@ def write_entity_summary(
         raise
 
 
-def mark_summary_attempt(driver: Any, slug: str, attempted_at: str) -> None:
+# ---------------------------------------------------------------------------
+# Contradiction resolution state — ONE definition shared by the /health
+# wiki_freshness snapshot and the scheduler's resolver. Both alias the entity
+# as ``e`` and the finding as ``f``.
+# ---------------------------------------------------------------------------
+
+# A finding is unresolved while the entity has no summary, or its summary
+# predates the finding (the finding is newer than the summary).
+UNRESOLVED_CONTRADICTION_PREDICATE = (
+    "(e.summary IS NULL "
+    "OR e.summary_updated_at IS NULL "
+    "OR e.summary_updated_at < f.detected_at)"
+)
+
+# The resolver parked the entity for a human AFTER this finding, with a stored
+# reason. A newer finding re-opens it.
+NEEDS_HUMAN_PREDICATE = (
+    "(e.wiki_needs_human_reason IS NOT NULL "
+    "AND e.wiki_needs_human_at >= f.detected_at)"
+)
+
+
+def mark_needs_human(driver: Any, slug: str, reason: str, marked_at: str) -> None:
+    """Park an entity's open contradiction for a human, with the reason.
+
+    Terminal outcome for entities a refresh cannot or must not resolve
+    (junk name, human-edit protected, refresh skipped or failing). /health
+    reports these under ``contradictions_needing_human`` instead of counting
+    them as unresolved forever. A later successful summary write, or a newer
+    finding, takes the entity out of this state.
+    """
+    try:
+        with driver.session() as session:
+            session.run(
+                """
+                MATCH (e:Entity {canonical_id: $slug})
+                SET e.wiki_needs_human_reason = $reason,
+                    e.wiki_needs_human_at     = $marked_at
+                """,
+                slug=slug,
+                reason=reason,
+                marked_at=marked_at,
+            )
+    except Exception as exc:
+        log_swallowed_error("wiki.mark_needs_human", exc, context={"slug": slug})
+        raise
+
+
+def record_refresh_failure(driver: Any, slug: str) -> None:
+    """Count one failed refresh (the job raised). Cleared by a summary write."""
+    try:
+        with driver.session() as session:
+            session.run(
+                """
+                MATCH (e:Entity {canonical_id: $slug})
+                SET e.summary_failures = coalesce(e.summary_failures, 0) + 1
+                """,
+                slug=slug,
+            )
+    except Exception as exc:
+        log_swallowed_error("wiki.record_refresh_failure", exc, context={"slug": slug})
+        raise
+
+
+def mark_summary_attempt(
+    driver: Any, slug: str, attempted_at: str, reason: str | None = None
+) -> None:
     """Record that a refresh ran for this entity and wrote no summary.
 
     ``write_entity_summary`` stamps ``summary_updated_at``, which is what ages
@@ -512,14 +629,58 @@ def mark_summary_attempt(driver: Any, slug: str, attempted_at: str) -> None:
             session.run(
                 """
                 MATCH (e:Entity {canonical_id: $slug})
-                SET e.summary_attempted_at = $attempted_at
+                SET e.summary_attempted_at = $attempted_at,
+                    e.summary_attempt_reason = $reason
                 """,
                 slug=slug,
                 attempted_at=attempted_at,
+                reason=reason,
             )
     except Exception as exc:
         log_swallowed_error("wiki.mark_summary_attempt", exc, context={"slug": slug})
         raise
+
+
+def summary_gap_breakdown(
+    session: Any, active_min: int, attempt_cutoff: str
+) -> dict[str, Any]:
+    """Explain every ACTIVE entity that has no summary, in ONE aggregate query.
+
+    Buckets (mutually exclusive, in this precedence):
+      * ``no_source`` — no ``(:Artifact)-[:MENTIONS]->(e)`` edge, so a refresh
+        has nothing to summarise from and the backfill never picks it;
+      * ``backoff`` — last attempt (``summary_attempted_at``) is at or after
+        ``attempt_cutoff``; ``backoff_by_reason`` groups these by the stored
+        ``summary_attempt_reason`` ("unknown" when none was stored);
+      * ``eligible`` — the backfill may enqueue it.
+    """
+    rows = session.run(
+        """
+        MATCH (e:Entity)
+        WHERE e.summary IS NULL AND coalesce(e.mention_count, 0) >= $active_min
+        WITH e,
+             exists((:Artifact)-[:MENTIONS]->(e)) AS has_source,
+             (e.summary_attempted_at IS NOT NULL
+              AND e.summary_attempted_at >= $attempt_cutoff) AS backed_off
+        WITH CASE WHEN NOT has_source THEN 'no_source'
+                  WHEN backed_off THEN 'backoff'
+                  ELSE 'eligible' END AS bucket,
+             CASE WHEN has_source AND backed_off
+                  THEN coalesce(e.summary_attempt_reason, 'unknown') END AS reason
+        RETURN bucket, reason, count(*) AS n
+        """,
+        active_min=active_min,
+        attempt_cutoff=attempt_cutoff,
+    )
+    out: dict[str, Any] = {"no_source": 0, "backoff": 0, "backoff_by_reason": {}, "eligible": 0}
+    for r in rows:
+        n = int(r["n"] or 0)
+        bucket = r["bucket"]
+        out[bucket] = out.get(bucket, 0) + n
+        if bucket == "backoff":
+            reason = r["reason"] or "unknown"
+            out["backoff_by_reason"][reason] = out["backoff_by_reason"].get(reason, 0) + n
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +793,7 @@ def get_backlinks(
     driver: Any,
     slug: str,
     limit: int = 50,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """Return entities that reference the entity identified by ``slug``.
 
     Three ``via`` sources, in precedence order (wikilink > mention > related):
@@ -652,7 +813,8 @@ def get_backlinks(
     All three sources are fetched in a single session, de-duplicated in Python
     (higher-priority ``via`` wins when a slug appears in multiple sources), and
     capped at ``limit``.  Returns ``[]`` when ``driver`` is ``None`` or an error
-    occurs.
+    occurs, and ``None`` when the target does not exist or its primary domain
+    is read-locked for this caller. A read-locked source entity is left out.
 
     Returns
     -------
@@ -662,17 +824,21 @@ def get_backlinks(
         return []
 
     _VIA_PRIORITY: dict[str, int] = {"wikilink": 0, "mention": 1, "related": 2}
+    src_locked = _slug("src.primary_domain")
+    art_locked = _slug("a.domain")
 
     try:
         with driver.session() as session:
             # Resolve the target entity's name so we can build the wikilink
             # CONTAINS predicate.  If the entity doesn't exist we return [].
             target_row = session.run(
-                "MATCH (e:Entity {canonical_id: $slug}) RETURN e.name AS name LIMIT 1",
+                "MATCH (e:Entity {canonical_id: $slug}) "
+                "RETURN e.name AS name, e.primary_domain AS primary_domain LIMIT 1",
                 slug=slug,
             ).single()
-            if target_row is None:
-                return []
+            locked = _locked_domains()
+            if target_row is None or _is_locked(target_row.get("primary_domain"), locked):
+                return None
             target_name: str = target_row["name"] or ""
 
             # Guard: an empty name would produce the token "[[", which
@@ -683,12 +849,13 @@ def get_backlinks(
 
             if has_valid_name:
                 result = session.run(
-                    """
+                    f"""
                     // via:wikilink — summaries that contain a [[target_name wikilink
                     MATCH (src:Entity)
                     WHERE src.canonical_id <> $slug
                       AND src.summary IS NOT NULL
                       AND src.summary CONTAINS $wikilink_token
+                      AND NOT {src_locked} IN $locked
                     RETURN src.canonical_id AS slug,
                            src.name         AS name,
                            src.entity_type  AS entity_type,
@@ -697,9 +864,11 @@ def get_backlinks(
                     UNION
 
                     // via:mention — entities co-mentioned in the same artifact
-                    MATCH (a:Artifact)-[:MENTIONS]->(target:Entity {canonical_id: $slug})
+                    MATCH (a:Artifact)-[:MENTIONS]->(target:Entity {{canonical_id: $slug}})
                     MATCH (a)-[:MENTIONS]->(src:Entity)
                     WHERE src.canonical_id <> $slug
+                      AND NOT {src_locked} IN $locked
+                      AND NOT {art_locked} IN $locked
                     RETURN src.canonical_id AS slug,
                            src.name         AS name,
                            src.entity_type  AS entity_type,
@@ -708,8 +877,9 @@ def get_backlinks(
                     UNION
 
                     // via:related — direct CO_MENTIONED edges
-                    MATCH (src:Entity)-[:CO_MENTIONED]-(target:Entity {canonical_id: $slug})
+                    MATCH (src:Entity)-[:CO_MENTIONED]-(target:Entity {{canonical_id: $slug}})
                     WHERE src.canonical_id <> $slug
+                      AND NOT {src_locked} IN $locked
                     RETURN src.canonical_id AS slug,
                            src.name         AS name,
                            src.entity_type  AS entity_type,
@@ -717,15 +887,18 @@ def get_backlinks(
                     """,
                     slug=slug,
                     wikilink_token=wikilink_token,
+                    locked=sorted(locked),
                 )
             else:
                 # No valid name — run mention + related branches only.
                 result = session.run(
-                    """
+                    f"""
                     // via:mention — entities co-mentioned in the same artifact
-                    MATCH (a:Artifact)-[:MENTIONS]->(target:Entity {canonical_id: $slug})
+                    MATCH (a:Artifact)-[:MENTIONS]->(target:Entity {{canonical_id: $slug}})
                     MATCH (a)-[:MENTIONS]->(src:Entity)
                     WHERE src.canonical_id <> $slug
+                      AND NOT {src_locked} IN $locked
+                      AND NOT {art_locked} IN $locked
                     RETURN src.canonical_id AS slug,
                            src.name         AS name,
                            src.entity_type  AS entity_type,
@@ -734,14 +907,16 @@ def get_backlinks(
                     UNION
 
                     // via:related — direct CO_MENTIONED edges
-                    MATCH (src:Entity)-[:CO_MENTIONED]-(target:Entity {canonical_id: $slug})
+                    MATCH (src:Entity)-[:CO_MENTIONED]-(target:Entity {{canonical_id: $slug}})
                     WHERE src.canonical_id <> $slug
+                      AND NOT {src_locked} IN $locked
                     RETURN src.canonical_id AS slug,
                            src.name         AS name,
                            src.entity_type  AS entity_type,
                            'related'         AS via
                     """,
                     slug=slug,
+                    locked=sorted(locked),
                 )
 
             # De-duplicate: keep highest-priority (lowest rank) via per slug.

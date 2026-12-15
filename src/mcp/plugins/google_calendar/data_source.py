@@ -30,13 +30,37 @@ logger = logging.getLogger("ai-companion.data_sources.google_calendar")
 # inherited adapt_query joins keywords and `get_events` filters the window by
 # them, so "what's on my calendar tomorrow?" searched events for the literal
 # word "calendar" and matched nothing. The time window is the real filter here.
-# "event" and "schedule" match ordinary questions that are not about a
-# calendar. The words below are the ones this source's own query rewrite
-# already treats as the ask.
-_CAL_QUERY_RE = re.compile(
-    r"\b(?:calendars?|appointments?|meetings?|agendas?)\b",
+# Relevance is a separate gate: scheduling words, including event and schedule,
+# and the time phrases a calendar question uses when it names no noun.
+_CALENDAR_KEYWORDS = (
+    "agenda",
+    "agendas",
+    "appointment",
+    "appointments",
+    "availability",
+    "calendar",
+    "calendars",
+    "event",
+    "events",
+    "meeting",
+    "meetings",
+    "next week",
+    "schedule",
+    "scheduled",
+    "schedules",
+    "today",
+    "tomorrow",
+)
+_CALENDAR_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(word) for word in sorted(_CALENDAR_KEYWORDS, key=len, reverse=True))
+    + r")\b",
     re.IGNORECASE,
 )
+
+# ``domain`` values that name this source or its category. A KB domain such
+# as "general" is not here, so is_relevant still applies to that fan-out.
+_CALENDAR_EXPLICIT_SCOPES = frozenset({"calendar", "google_calendar"})
 
 _CAL_META_WORDS = frozenset({
     "calendar", "event", "events", "meeting", "meetings", "appointment",
@@ -75,6 +99,7 @@ class GoogleCalendarDataSource(DataSource):
     # .call_tool("google_workspace", ...)) — lets query_all skip this source
     # without an MCP call while that connector's breaker is OPEN.
     mcp_connector_name = "google_workspace"
+    explicit_scopes = _CALENDAR_EXPLICIT_SCOPES
 
     def is_configured(self) -> bool:
         return (
@@ -86,7 +111,9 @@ class GoogleCalendarDataSource(DataSource):
         )
 
     def is_relevant(self, raw_query: str, keywords: list[str]) -> bool:
-        return bool(_CAL_QUERY_RE.search(raw_query or ""))
+        # Keywords can contain "calendar" for a question that is not about
+        # one. The gate reads the question itself.
+        return bool(_CALENDAR_RE.search(raw_query or ""))
 
     async def _call_mcp(self, tool_name: str, args: dict[str, Any]) -> Any:
         # Inject the account on every call rather than at each call site —

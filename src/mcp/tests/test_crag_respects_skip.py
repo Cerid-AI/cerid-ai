@@ -8,6 +8,7 @@ consumer-restricted query was sent out the same way."""
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -42,7 +43,18 @@ def test_a_skipped_retrieval_sends_nothing_out(registry, reason):
 
 
 def test_an_empty_but_unskipped_retrieval_still_goes_out(registry):
-    out = asyncio.run(crag.augment_external_crag({"results": [], "sources": []}, "population of Lagos", None, 0.6))
+    # The one fetched row is scored. The stub keeps it; this test is about the
+    # gate, and a real cross-encoder would reject the placeholder "x".
+    with (
+        patch("core.retrieval.reranker._score_pairs", lambda _q, docs: [1.0] * len(docs)),
+        patch("config.RERANK_MODE", "cross_encoder"),
+        patch("config.ENABLE_CASCADE_RERANK", False),
+        patch("core.agents.query_agent._maybe_rerank_via_quenchforge", new=AsyncMock(return_value=None)),
+        patch("core.agents.query_agent._maybe_rerank_via_sidecar", new=AsyncMock(return_value=None)),
+    ):
+        out = asyncio.run(crag.augment_external_crag(
+            {"results": [], "sources": []}, "population of Lagos", None, 0.6,
+        ))
     assert registry.calls == 1 and out["results"][0]["source_type"] == "external"
 
 

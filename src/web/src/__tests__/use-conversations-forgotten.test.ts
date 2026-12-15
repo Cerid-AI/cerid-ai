@@ -125,6 +125,9 @@ describe("useConversations honours server-side forgets", () => {
     })
     let id = ""
     act(() => { id = result.current.create(MODEL) })
+    act(() => {
+      result.current.addMessage(id, { id: "m1", role: "user", content: "hi", timestamp: 1 })
+    })
     await vi.waitFor(() => {
       expect(api.syncConversation).toHaveBeenCalledTimes(1)
     })

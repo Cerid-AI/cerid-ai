@@ -204,6 +204,76 @@ class TestProbeLocalThroughputOllama:
         assert cfg.local_gen_tok_s == pytest.approx(19.0)
 
 
+class _JobRecords(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[dict] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        import json as _json
+
+        self.records.append(_json.loads(self.format(record)))
+
+
+@pytest.fixture
+def probe_job_records():
+    from core.telemetry_kit.estate_telemetry import RecordFormatter
+
+    logger = logging.getLogger("estate_telemetry.job")
+    handler = _JobRecords()
+    handler.setFormatter(RecordFormatter(service="memory", owner="cerid-ai-internal"))
+    old_level, old_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+
+
+class TestProbeNamesItself:
+    """The model server logs the probe's request id; job.finished carries the same one."""
+
+    async def test_probe_call_and_job_record_share_a_request_id(self, monkeypatch, probe_job_records):
+        from core.utils.tracing import tracing_headers
+
+        monkeypatch.setattr(mod.config, "INTERNAL_LLM_PROVIDER", "ollama", raising=False)
+        monkeypatch.setattr(mod, "effective_local_model_async", AsyncMock(return_value="m"))
+        sent: list[str] = []
+
+        async def _post(url: str, *, json: dict) -> _FakeResponse:  # noqa: ARG001
+            sent.append(tracing_headers(url)["X-Request-ID"])
+            return _FakeResponse({
+                "prompt_eval_count": 215, "prompt_eval_duration": 1_000_000_000,
+                "eval_count": 19, "eval_duration": 1_000_000_000,
+            })
+
+        _wire_fake_client(monkeypatch, _post)
+        await mod.probe_local_throughput()
+
+        assert [(r["job"], r["outcome"]) for r in probe_job_records] == [("local_throughput_probe", "ok")]
+        assert sent and sent[0] and probe_job_records[0]["request_id"] == sent[0]
+
+    async def test_a_failed_probe_records_failed(self, monkeypatch, probe_job_records):
+        monkeypatch.setattr(mod.config, "INTERNAL_LLM_PROVIDER", "ollama", raising=False)
+        monkeypatch.setattr(mod, "effective_local_model_async", AsyncMock(return_value="m"))
+
+        async def _post(url: str, *, json: dict) -> _FakeResponse:  # noqa: ARG001
+            raise httpx.ConnectError("refused")
+
+        _wire_fake_client(monkeypatch, _post)
+        await mod.probe_local_throughput()
+
+        assert [(r["outcome"], r.get("reason")) for r in probe_job_records] == [("failed", "ConnectError")]
+
+    async def test_no_record_when_the_provider_is_not_local(self, probe_job_records):
+        await mod.probe_local_throughput()
+        assert probe_job_records == []
+
+
 # ---------------------------------------------------------------------------
 # probe_local_throughput — timeout / failure
 # ---------------------------------------------------------------------------

@@ -46,11 +46,14 @@ Public API is unchanged — all callers of ``ingest_content`` and
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -63,13 +66,16 @@ from app.services.storage_metrics import get_storage_report
 from core.context.identity import get_tenant_id
 from core.forget import registry as forget_registry
 from core.lineage.current import CURRENT_ONLY_WHERE, VERSION_CLOSED
+from core.privacy.spans import MASKED_METADATA_KEYS
 from core.retrieval.artifact_rows import remove_artifact_hype_rows
 from core.retrieval.chunk_ids import ChunkIdAssigner
+from core.telemetry_kit.estate_telemetry import job
 from core.utils import cache
-from core.utils.embeddings import embedding_stamp
+from core.utils.embeddings import assert_chunk_write_allowed, embedding_stamp
 from core.utils.loop_local import LoopLocal
 from core.utils.swallowed import log_swallowed_error
 from core.utils.time import utcnow_iso
+from core.utils.tracing import background_request_id
 from errors import StorageLimitExceededError
 from utils.chunker import (
     chunk_text,
@@ -324,6 +330,18 @@ def _record_embeddings(records: list[dict[str, Any]]) -> dict[str, list[list[flo
     return {"embeddings": [[float(x) for x in v] for v in ef([r.get("embed_text", r["text"]) for r in records])]}
 
 
+def _stamp_layout_embed(meta: dict[str, Any], title: str) -> None:
+    """Record which string a layout chunk's vector was computed from.
+
+    The vector itself is unchanged: ``_record_embeddings`` still embeds the
+    title and the body, or the body alone. The probe and the restamp check
+    read this back so they score that string, not the stored source header.
+    """
+    from app.startup.invariants import layout_embed_meta
+
+    meta.update(layout_embed_meta(title))
+
+
 def validate_file_path(file_path: str) -> Path:
     """Ensure file_path resolves within the configured archive directory."""
     allowed_root = Path(config.ARCHIVE_PATH).resolve()
@@ -348,6 +366,27 @@ def _content_hash(content: str) -> str:
 # Artifacts without the stamp were hashed on the file's decoded bytes (version
 # 1, for those formats) or on text that never changed (plain-text formats).
 CONTENT_HASH_VERSION_EXTRACTED_TEXT = "2"
+
+# ``source_path`` and ``permanode_id`` are parameters, not caller metadata.
+# The reference fields are written only by :func:`cite_reference`. A path key
+# is not an artifact field.
+_DROPPED_CALLER_METADATA = frozenset({
+    "source_path",
+    "permanode_id",
+    "reference_state",
+    "claim_id",
+    "cited_at",
+    "sensitivity",
+    "household_path",
+    "file_path",
+    "path",
+})
+_PERMANODE_ID = re.compile(r"^[0-9a-f]{32}$")
+REFERENCE_CURRENT = "current"
+REFERENCE_GONE = "gone"
+# Retrieval reads chunks. A reingest rebuilds that metadata from the call, so
+# these four are copied off the artifact the call is editing.
+_CITATION_CHUNK_FIELDS = ("permanode_id", "reference_state", "claim_id", "cited_at", "sensitivity")
 
 
 def _recovery_correlation_key(content: str, source_uri: str, tenant: str) -> str:
@@ -406,6 +445,25 @@ def _flip_chunks_committed(collection: Any, chunk_ids: list[str]) -> None:
         log_swallowed_error("app.services.ingestion.flip_committed", e)
 
 
+# Set while an ingest stores text whose definite spans could not be masked (the
+# span store has no keys): no derived pass may read it until the sweep masks it.
+_DERIVED_HELD: ContextVar[bool] = ContextVar("ingest_derived_held", default=False)
+# Chunk metadata flag for the same hold; the release sweep sets it to "false".
+DERIVED_HELD_KEY = "derived_held"
+
+
+def _hold_before_write(artifact_id: str, domain: str, base_meta: dict[str, Any]) -> None:
+    """Record the hold before any chunk is written, and flag the chunks, so a
+    derived pass that runs mid-ingest, or reads rows directly, refuses them.
+    A hold that cannot be recorded fails the ingest."""
+    if not _DERIVED_HELD.get():
+        return
+    from core.privacy.store import get_span_store
+
+    get_span_store().hold_enrichment(artifact_id, domain)
+    base_meta[DERIVED_HELD_KEY] = "true"
+
+
 def _enqueue_entity_extraction_if_enabled(artifact_id: str) -> None:
     """Enqueue an EntityExtractionJob post-commit when the flag is on.
 
@@ -420,6 +478,8 @@ def _enqueue_entity_extraction_if_enabled(artifact_id: str) -> None:
     ``CERID_ENTITY_EXTRACTION_ENABLED=false`` to revert to backfill-only
     behaviour.  Lazy imports keep the cost at zero when disabled.
     """
+    if _DERIVED_HELD.get():
+        return
     import os
     val = os.environ.get("CERID_ENTITY_EXTRACTION_ENABLED", "true").strip().lower()
     if val not in ("true", "1", "yes", "on"):
@@ -472,6 +532,8 @@ def _enqueue_hype_jobs_if_enabled(
     flag is off (the default).  Silently skips if the processor queue is
     unavailable (e.g. unit tests that don't boot the full app stack).
     """
+    if _DERIVED_HELD.get():
+        return
     import os
     val = os.environ.get("RETRIEVAL_HYPE_ENABLED", "false").strip().lower()
     if val not in ("true", "1", "yes", "on"):
@@ -584,6 +646,206 @@ def note_source_path(artifact_id: str, source_path: str | None, filename: str | 
         graph.set_artifact_properties(get_neo4j(), artifact_id, props)
     except Exception as e:  # noqa: BLE001 — identity bookkeeping must not fail the ingest
         log_swallowed_error("app.services.ingestion.source_path_note", e)
+
+
+def require_permanode_id(value: str) -> str:
+    """The Steward permanode id: 32 lowercase hex characters."""
+    if not _PERMANODE_ID.fullmatch(value):
+        raise ValueError("permanode_id must be 32 lowercase hex characters")
+    return value
+
+
+# Posted class, then the domains that class may use. The domain is not rewritten.
+_ADMIT_DOMAINS: dict[str, frozenset[str]] = {
+    "ordinary": frozenset({"general"}),
+    "personal": frozenset({"personal", "calendar", "inbox"}),
+    "key_pii": frozenset({"key_pii"}),
+}
+
+def _permanode_refusal(
+    content: str,
+    domain: str,
+    sensitivity: str | None,
+    decision: str | None,
+    reason: str | None,
+    verdict: str | None = None,
+) -> str | None:
+    """Why a permanode ingest must not be chunked. None means admit.
+
+    The reason is not parsed, no class is raised, and nothing here calls a
+    model or reads a path. A refusal stores no artifact and no permanode id.
+    A document verdict other than extract-candidate is not ordinary text:
+    link-media may land only in media, and catalog-only stays out.
+    """
+    if verdict in {"catalog-only", "resource-fork-only"}:
+        return "verdict"
+    if verdict == "link-media":
+        if domain != "media" or sensitivity not in {None, "ordinary", "personal"}:
+            return "verdict"
+        if decision != "admit":
+            return "decision"
+        if not isinstance(reason, str) or reason == "":
+            return "reason"
+        if not isinstance(content, str) or content == "":
+            return "body"
+        return None
+    if verdict not in {None, "extract-candidate"}:
+        return "verdict"
+    if decision != "admit":
+        return "decision"
+    if not isinstance(reason, str) or reason == "":
+        return "reason"
+    if not isinstance(content, str) or content == "":
+        return "body"
+    allowed = _ADMIT_DOMAINS.get(sensitivity) if isinstance(sensitivity, str) else None
+    if allowed is None or domain not in allowed:
+        return "class"
+    return None
+
+
+def _vectors_for_update(embeddings: Any, count: int) -> list[Any] | None:
+    """Stored vectors to hand back with a metadata update.
+
+    An update that omits embeddings asks the collection to recompute them.
+    A citation changes metadata only.
+    """
+    if embeddings is None:
+        return None
+    try:
+        rows = list(embeddings)
+    except TypeError:
+        return None
+    if len(rows) != count or any(row is None for row in rows):
+        return None
+    return rows
+
+
+def _stamp_chunk_fields(domain: str, artifact_id: str, fields: dict[str, str]) -> None:
+    """Write citation fields onto existing chunk metadata. Does not delete rows
+    and does not recompute embeddings."""
+    if not domain or not artifact_id or not fields:
+        return
+    chroma = get_chroma()
+    collection = chroma.get_or_create_collection(name=config.collection_name(domain))
+    got = collection.get(
+        where={"artifact_id": artifact_id},
+        include=["metadatas", "embeddings"],
+    )
+    ids = list(got.get("ids") or [])
+    if not ids:
+        return
+    vectors = _vectors_for_update(got.get("embeddings"), len(ids))
+    if vectors is None:
+        raise RuntimeError(
+            f"citation metadata for {artifact_id} was not written: stored embeddings were not readable"
+        )
+    updated = []
+    for meta in list(got.get("metadatas") or []):
+        row = dict(meta or {})
+        row.update(fields)
+        updated.append(row)
+    collection.update(ids=ids, metadatas=updated, embeddings=vectors)
+
+
+def _held_permanode(permanode_id: str, domain: str) -> dict[str, Any] | None:
+    """The duplicate answer for an id another artifact already holds, or None."""
+    held = graph.find_artifact_by_permanode_id(get_neo4j(), permanode_id)
+    if not held:
+        return None
+    logger.info(
+        "permanode %s already held by artifact %s (reference_state=%s)",
+        permanode_id, held["id"], held.get("reference_state") or REFERENCE_CURRENT,
+    )
+    return {
+        "status": "duplicate",
+        "artifact_id": held["id"],
+        "domain": held.get("domain") or domain,
+        "chunks": 0,
+        "timestamp": utcnow_iso(),
+        "duplicate_of": held.get("filename") or "",
+        "permanode_id": permanode_id,
+    }
+
+
+def _is_permanode_conflict(exc: Exception) -> bool:
+    """The uniqueness constraint refused an id another artifact holds."""
+    text = str(exc).lower()
+    return "permanode_id" in text and ("constraint" in text or "already exists" in text)
+
+
+def _bind_new_permanode(
+    artifact_id: str,
+    domain: str,
+    permanode_id: str,
+    sensitivity: str | None = None,
+) -> str:
+    """Store ``permanode_id`` when the artifact does not already hold one.
+
+    Returns the id the artifact keeps. Does not write a path and does not
+    re-embed. A gone reference stays gone. ``sensitivity`` is the posted
+    class, stored only with a new id.
+    """
+    driver = get_neo4j()
+    bound = graph.get_artifact_citation(driver, artifact_id)
+    if bound is None:
+        raise LookupError(artifact_id)
+    stored = str(bound.get("permanode_id") or "")
+    if stored:
+        return stored
+    # Read and write in one statement: a racing bind of another id loses here.
+    kept = graph.bind_permanode_id(driver, artifact_id, permanode_id)
+    if kept is None:
+        raise LookupError(artifact_id)
+    if kept != permanode_id:
+        return kept
+    state = str(bound.get("reference_state") or "") or REFERENCE_CURRENT
+    if state not in (REFERENCE_CURRENT, REFERENCE_GONE):
+        state = REFERENCE_CURRENT
+    fields = {"permanode_id": permanode_id, "reference_state": state}
+    if sensitivity:
+        fields["sensitivity"] = sensitivity
+    graph.set_artifact_properties(driver, artifact_id, fields)
+    _stamp_chunk_fields(str(bound.get("domain") or domain), artifact_id, fields)
+    return permanode_id
+
+
+def cite_reference(
+    artifact_id: str,
+    *,
+    reference_state: str,
+    claim_id: str,
+    cited_at: str | None = None,
+) -> dict[str, str]:
+    """Record that the artifact's file is no longer current.
+
+    Sets ``reference_state``, ``claim_id``, and ``cited_at`` on the artifact
+    and on its existing chunk metadata. Does not delete chunks and does not
+    forget the artifact.
+    """
+    if reference_state != REFERENCE_GONE:
+        raise ValueError("reference_state must be gone")
+    claim = str(claim_id).strip()
+    if not claim:
+        raise ValueError("claim_id is required")
+    when = cited_at or utcnow_iso()
+    driver = get_neo4j()
+    target = graph.get_artifact_citation(driver, artifact_id)
+    if target is None:
+        raise LookupError(artifact_id)
+    fields = {
+        "reference_state": REFERENCE_GONE,
+        "claim_id": claim,
+        "cited_at": when,
+    }
+    graph.set_artifact_properties(driver, artifact_id, fields)
+    _stamp_chunk_fields(str(target.get("domain") or ""), artifact_id, fields)
+    return {
+        "artifact_id": artifact_id,
+        "reference_state": REFERENCE_GONE,
+        "claim_id": claim,
+        "cited_at": when,
+        "permanode_id": str(target.get("permanode_id") or ""),
+    }
 
 
 def _current_version_rows(collection: Any, artifact_id: str) -> dict[str, dict[str, Any]]:
@@ -737,6 +999,16 @@ def _drop_purged_chunks(
     return [records[i] for i in keep], ([pre_metas[i] for i in keep] if pre_metas else pre_metas)
 
 
+def _kept_citation_fields(prev: dict) -> dict[str, str]:
+    """Citation fields already stored on ``prev``, for the chunks a reingest rebuilds."""
+    kept: dict[str, str] = {}
+    for key in _CITATION_CHUNK_FIELDS:
+        value = prev.get(key)
+        if isinstance(value, str) and value:
+            kept[key] = value
+    return kept
+
+
 def _reingest_artifact(
     prev: dict,
     content: str,
@@ -831,7 +1103,7 @@ def _reingest_artifact(
         )
 
         # Contextual enrichment — LLM-generated situational summaries per chunk
-        if config.ENABLE_CONTEXTUAL_CHUNKS:
+        if config.ENABLE_CONTEXTUAL_CHUNKS and not _DERIVED_HELD.get():
             try:
                 from core.utils.contextual import contextualize_chunks
                 chunks = contextualize_chunks(chunks, content, metadata)
@@ -895,10 +1167,12 @@ def _reingest_artifact(
     # Caller-supplied metadata cannot override tenant_id — that would let
     # an upload escape its own tenant scope at retrieval time.
     base_meta["tenant_id"] = get_tenant_id()
+    _hold_before_write(artifact_id, domain, base_meta)
     # Phase 4.4 — re-ingested chunks get the same non-spoofable embedding
     # stamp as fresh ingests (ingest_content); without it a re-index would
     # strip the version provenance the re-embed job keys on.
     base_meta.update(embedding_stamp(domain))
+    base_meta.update(_kept_citation_fields(prev))
 
     chunk_records, pre_chunk_metadatas = _drop_purged_chunks(chunk_records, pre_chunk_metadatas)
     chunk_ids = [r["id"] for r in chunk_records]
@@ -922,6 +1196,7 @@ def _reingest_artifact(
             merged["tenant_id"] = base_meta["tenant_id"]
             merged["chunk_level"] = "child"
             merged["parent_chunk_id"] = ""
+            _stamp_layout_embed(merged, doc_title)
             chunk_metadatas.append(merged)
     else:
         chunk_metadatas = [
@@ -946,11 +1221,13 @@ def _reingest_artifact(
     # Every passage of the new text can be one the user purged; the node is
     # then updated to hold none.
     if chunk_ids:
+        record_embeddings = _record_embeddings(chunk_records)
+        assert_chunk_write_allowed(record_embeddings.get("embeddings"))
         collection.upsert(
             ids=chunk_ids,
             documents=chunk_documents,
             metadatas=chunk_metadatas,
-            **_record_embeddings(chunk_records),
+            **record_embeddings,
         )
     if content_changed:
         _close_rows(collection, domain, artifact_id, prior_version, closing, current_rows, now)
@@ -1203,6 +1480,35 @@ def _forget_gate(artifact_id: str, on_forgotten: str) -> dict[str, Any] | None:
     return None
 
 
+_INGEST_SKIP = frozenset({"skipped", "dropped"})
+_INGEST_FAIL = frozenset({"error", "failed"})
+
+
+def _note_ingest_outcome(run: Any, result: Any) -> None:
+    """Map an ingest return status onto the open ``job.finished`` run."""
+    if not isinstance(result, dict):
+        return
+    status = result.get("status")
+    if status in _INGEST_SKIP:
+        run.skip(str(result.get("reason") or status))
+    elif status in _INGEST_FAIL:
+        run.fail(str(result.get("error") or result.get("reason") or status))
+
+
+def _record_ingest(fn):
+    """One ``job.finished`` per ingest run. A raise is ``failed`` and propagates."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with background_request_id(), job("ingest") as run:
+            result = fn(*args, **kwargs)
+            _note_ingest_outcome(run, result)
+            return result
+
+    return wrapper
+
+
+@_record_ingest
 def ingest_content(
     content: str,
     domain: str = "general",
@@ -1215,6 +1521,215 @@ def ingest_content(
     prior_hashes: Sequence[str] = (),
     on_forgotten: Literal["readd", "skip"] = "readd",
     source_path: str | None = None,
+    permanode_id: str | None = None,
+    sensitivity: str | None = None,
+    decision: str | None = None,
+    reason: str | None = None,
+    verdict: str | None = None,
+) -> dict:
+    """Ingest, then record the caller among the artifact's writers.
+
+    Every branch below that names an artifact, a new one or an existing one
+    this content landed on, records the writer here, so removal in a
+    write-only domain (``app.routers.sdk``) can tell a sole writer from a
+    shared node. A failed record raises: an unrecorded writer would let
+    another consumer remove this content.
+
+    A node its sole writer has claimed for removal takes no new writer. The
+    ingest then runs again from the start, as a new ingest once the purge has
+    removed the node; if the node is still being removed, the answer is an
+    error to retry, never a success the purge would undo.
+    """
+    original = content
+    masking = _SpanMasking.prepare(content, pre_chunked, metadata)
+    content, pre_chunked, metadata = masking.content, masking.pre_chunked, masking.metadata
+    if masking.spans:
+        # Content already held under its unmasked text is that same document.
+        prior_hashes = (*prior_hashes, _content_hash(original))
+    # Every identity this text has had, before anything is written: a document
+    # forgotten under its unmasked hash stays forgotten once it is masked.
+    for held_as in dict.fromkeys((*prior_hashes, _content_hash(content))):
+        gated = _forget_gate(held_as, on_forgotten)
+        if gated is not None:
+            return gated
+    masking.keep()
+
+    def _run() -> dict:
+        return _ingest_content(
+            content,
+            domain,
+            metadata,
+            skip_quality=skip_quality,
+            pre_chunked=pre_chunked,
+            enrich=enrich,
+            force_reindex=force_reindex,
+            prior_hashes=prior_hashes,
+            on_forgotten=on_forgotten,
+            source_path=source_path,
+            permanode_id=permanode_id,
+            sensitivity=sensitivity,
+            decision=decision,
+            reason=reason,
+            verdict=verdict,
+        )
+
+    writer = str((metadata or {}).get("client_source") or "")
+    held = _DERIVED_HELD.set(masking.holds_spans)
+    try:
+        result = masking.finish(_run(), original, domain)
+    finally:
+        _DERIVED_HELD.reset(held)
+    for attempt in range(2):
+        artifact_id = result.get("artifact_id") if isinstance(result, dict) else None
+        if not artifact_id:
+            return result
+        # No node matched after a failed graph write is not a race: recovery
+        # rebuilds that node with an unknown writer.
+        if graph.add_writer(get_neo4j(), artifact_id, writer) or result.get("status") not in _WRITER_STATUSES:
+            return result
+        if attempt == 0:
+            logger.info("artifact %s is being removed; ingesting again", artifact_id)
+            held = _DERIVED_HELD.set(masking.holds_spans)
+            try:
+                result = masking.finish(_run(), original, domain)
+            finally:
+                _DERIVED_HELD.reset(held)
+    return {
+        "status": "error",
+        "domain": domain,
+        "chunks": 0,
+        "timestamp": utcnow_iso(),
+        "error": "The matching artifact is being removed; retry the ingest",
+    }
+
+
+# Results that name an artifact this ingest landed on.
+_WRITER_STATUSES = frozenset({"success", "updated", "duplicate"})
+# Results whose text this ingest wrote.
+_HELD_STATUSES = frozenset({"success", "updated"})
+
+
+
+def _masked_metadata_texts(metadata: Any) -> list[str]:
+    if not isinstance(metadata, dict):
+        return []
+    return [v for k, v in metadata.items() if k in MASKED_METADATA_KEYS and isinstance(v, str)]
+
+
+def _mask_metadata(metadata: dict[str, Any] | None, spans: list[Any], known: Any = None) -> dict[str, Any] | None:
+    """``metadata`` with its text keys masked; the same object when nothing changed."""
+    from core.privacy.store import mask_for_store
+
+    if not isinstance(metadata, dict):
+        return metadata
+    changed: dict[str, Any] = {}
+    for key in MASKED_METADATA_KEYS:
+        value = metadata.get(key)
+        if isinstance(value, str) and value:
+            masked, more = mask_for_store(value, known)
+            if more:
+                spans.extend(more)
+                changed[key] = masked
+    return {**metadata, **changed} if changed else metadata
+
+
+class _SpanMasking:
+    """Definite key-PII and secret spans masked before anything chunks, embeds,
+    enriches or indexes the text (estate-spans contract). Values go to the
+    protected span store before the masked text is written; candidates queue
+    for review once the artifact id is known."""
+
+    def __init__(self, content: str, pre_chunked: list[dict[str, Any]] | None,
+                 spans: list[Any], ready: bool, holds_spans: bool = False,
+                 metadata: dict[str, Any] | None = None) -> None:
+        self.content = content
+        self.pre_chunked = pre_chunked
+        self.metadata = metadata
+        self.spans = spans
+        self.ready = ready
+        # Unmasked definite spans stored because the store could not keep them.
+        self.holds_spans = holds_spans
+
+    @classmethod
+    def prepare(
+        cls, content: str, pre_chunked: list[dict[str, Any]] | None, metadata: dict[str, Any] | None = None,
+    ) -> _SpanMasking:
+        from core.privacy.registry import known_values
+        from core.privacy.store import mask_for_store, store_ready
+
+        # One registry snapshot for the whole ingest. An unusable registry is a
+        # system fault: derived passes wait for the sweep, whatever the text holds.
+        known = known_values()
+        if not store_ready():
+            # Masking a value the store cannot keep would lose it. The text is
+            # stored as is and every derived pass waits for the sweep to mask it.
+            from core.privacy.spans import find_spans
+
+            texts = [content, *(str(c.get("text") or "") for c in pre_chunked or []),
+                     *_masked_metadata_texts(metadata), *(t for c in pre_chunked or []
+                                                         for t in _masked_metadata_texts(c.get("metadata")))]
+            holds = not known.ready or any(s.certainty == "definite" for t in texts for s in find_spans(t, known))
+            return cls(content, pre_chunked, [], False, holds, metadata)
+        masked, spans = mask_for_store(content, known)
+        masked_meta = _mask_metadata(metadata, spans, known)
+        chunks = pre_chunked
+        if pre_chunked:
+            chunks = []
+            for chunk in pre_chunked:
+                text, more = mask_for_store(str(chunk.get("text") or ""), known)
+                spans.extend(more)
+                chunk_meta = chunk.get("metadata")
+                masked_chunk_meta = (_mask_metadata(chunk_meta, spans, known)
+                                     if isinstance(chunk_meta, dict) else chunk_meta)
+                if more or masked_chunk_meta is not chunk_meta:
+                    chunk = {**chunk, "text": text, "metadata": masked_chunk_meta}
+                chunks.append(chunk)
+        return cls(masked, chunks, spans, True, holds_spans=not known.ready, metadata=masked_meta)
+
+    def keep(self) -> None:
+        """Store the values before the masked text exists anywhere: a crash after this loses nothing."""
+        if self.spans:
+            from core.privacy.store import get_span_store
+
+            get_span_store().record_spans(self.spans, "")
+
+    def finish(self, result: Any, original: str, domain: str) -> Any:
+        if not isinstance(result, dict):
+            return result
+        if not self.ready:
+            result["spans"] = {"masked": 0, "candidates": 0, "store": "unavailable"}
+            if self.holds_spans and result.get("artifact_id") and result.get("status") in _HELD_STATUSES:
+                result["spans"]["enrichment"] = "held"
+            return result
+        artifact_id = result.get("artifact_id")
+        if artifact_id and result.get("status") in _WRITER_STATUSES and self.spans:
+            from core.privacy.store import get_span_store, owner_key
+
+            get_span_store().record_spans(self.spans, owner_key("artifact", str(artifact_id)), domain)
+        # The detector proposes no candidates (known values only); the key stays for callers.
+        result["spans"] = {"masked": len({s.span_id for s in self.spans}), "candidates": 0}
+        if self.holds_spans and artifact_id and result.get("status") in _HELD_STATUSES:
+            result["spans"]["enrichment"] = "held"
+        return result
+
+
+def _ingest_content(
+    content: str,
+    domain: str = "general",
+    metadata: dict[str, Any] | None = None,
+    *,
+    skip_quality: bool = False,
+    pre_chunked: list[dict[str, Any]] | None = None,
+    enrich: bool = True,
+    force_reindex: bool = False,
+    prior_hashes: Sequence[str] = (),
+    on_forgotten: Literal["readd", "skip"] = "readd",
+    source_path: str | None = None,
+    permanode_id: str | None = None,
+    sensitivity: str | None = None,
+    decision: str | None = None,
+    reason: str | None = None,
+    verdict: str | None = None,
 ) -> dict:
     """Core ingest path. Called by REST endpoints, agents, and MCP tool dispatcher.
 
@@ -1222,6 +1737,19 @@ def ingest_content(
     versions (spec §7). Only :func:`ingest_file`, which read the file, passes
     it; a ``source_path`` in caller metadata is dropped, so no caller can name
     another document's path and replace its text.
+
+    ``permanode_id`` is the Steward 32-hex id and has the same privilege:
+    caller metadata that contains it is dropped. A second offer of an id
+    already stored returns that artifact, including one whose reference is
+    gone, and does not embed or write a path. The content hash stays the
+    hash of the extracted text.
+
+    An id that is not already stored is chunked only when ``decision`` is
+    ``admit``, ``reason`` is a non-empty string, the body is present, and
+    ``sensitivity`` may use the posted domain: ordinary only general,
+    personal only personal, calendar, or inbox, and key_pii only key_pii.
+    Anything else writes no chunk and stores no id. The domain is not
+    rewritten and the reason is not parsed.
 
     ``prior_hashes`` are the content hashes earlier releases computed for this
     same input (``ingest_file`` passes the decoded-bytes hash for a PDF, DOCX,
@@ -1263,13 +1791,37 @@ def ingest_content(
     from ``domain`` above, so domain corrections go through ``recategorize()``
     (Track B), never here. Classifier failure logs + proceeds untagged;
     ingest never blocks on it.
+
+    Enrichment, contextual chunks, HyPE and entity extraction run for every
+    class: the text reaching them has its key-PII and secret spans masked
+    (``ingest_content``), and a cloud call masks again on egress.
     """
     if not config.corpus_domain(domain):
         raise OntologyError(f"{domain} is not a corpus domain and cannot be ingested", allowed=[])
-    _check_storage_backpressure()
-    metadata = {k: v for k, v in (metadata or {}).items() if k != "source_path"}
+    metadata = {k: v for k, v in (metadata or {}).items() if k not in _DROPPED_CALLER_METADATA}
     if source_path:
         metadata["source_path"] = source_path
+    if permanode_id:
+        permanode_id = require_permanode_id(permanode_id)
+        held = _held_permanode(permanode_id, domain)
+        if held:
+            return held
+        refusal = _permanode_refusal(content, domain, sensitivity, decision, reason, verdict)
+        if refusal is not None:
+            logger.info("permanode %s not admitted (%s)", permanode_id, refusal)
+            from app.observability.permanode_gate import record_skip
+
+            record_skip(get_redis, refusal, sensitivity)
+            return {
+                "status": "skipped",
+                "reason": refusal,
+                "domain": domain,
+                "chunks": 0,
+                "timestamp": utcnow_iso(),
+            }
+        metadata.pop("decision", None)
+        metadata.pop("reason", None)
+    _check_storage_backpressure()
 
     chroma = get_chroma()
     coll_name = config.collection_name(domain)
@@ -1293,6 +1845,40 @@ def ingest_content(
     # to _reingest_artifact (which owns idempotent old-chunk cleanup).
     existing = None if force_reindex else _check_duplicate((content_hash, *prior_hashes), domain)
     if existing:
+        if permanode_id and existing.get("domain") != domain:
+            # The same text already lives in another domain. Binding the id
+            # there would file a permanode the gate admitted for ``domain``
+            # under a domain it never judged, and name that domain back.
+            logger.info("permanode %s not bound: identical text is held in another domain", permanode_id)
+            return {
+                "status": "skipped",
+                "reason": "domain",
+                "domain": domain,
+                "chunks": 0,
+                "timestamp": utcnow_iso(),
+            }
+        if permanode_id:
+            try:
+                kept = _bind_new_permanode(
+                    existing["id"], existing.get("domain") or domain, permanode_id, sensitivity,
+                )
+            except Exception as e:
+                if not _is_permanode_conflict(e):
+                    raise
+                log_swallowed_error("app.services.ingestion.permanode_bind_conflict", e)
+                held = _held_permanode(permanode_id, domain)
+                if held is None:
+                    raise
+                return held
+            return {
+                "status": "duplicate",
+                "artifact_id": existing["id"],
+                "domain": existing["domain"],
+                "chunks": 0,
+                "timestamp": utcnow_iso(),
+                "duplicate_of": existing["filename"],
+                "permanode_id": kept,
+            }
         note_source_path(existing["id"], (metadata or {}).get("source_path"), (metadata or {}).get("filename"))
         fname = (metadata or {}).get("filename", "?")
         logger.info(
@@ -1336,8 +1922,10 @@ def ingest_content(
     # them, so without this an edited note always produced a duplicate.
     # Migration-safe: find_artifact_by_external_id never matches artifacts that
     # predate the external_id property.
+    # A permanode id that is not already held is a new artifact. Matching
+    # external_id, source_path, or filename must not rewrite the old one.
     _external_id = (metadata or {}).get("external_id")
-    if _external_id:
+    if _external_id and not permanode_id:
         try:
             _source_kind = (metadata or {}).get("source_kind", "")
             prev = graph.find_artifact_by_external_id(
@@ -1357,7 +1945,7 @@ def ingest_content(
     # two documents. The basename check below covers only artifacts with no
     # path (uploads, and files ingested before paths were kept).
     _source_path = (metadata or {}).get("source_path")
-    if _source_path:
+    if _source_path and not permanode_id:
         try:
             prev = graph.find_artifact_by_source_path(get_neo4j(), _source_path, domain)
             if prev and (force_reindex or prev["content_hash"] != content_hash):
@@ -1371,7 +1959,7 @@ def ingest_content(
 
     # Re-ingestion check: same filename, different content
     fname = (metadata or {}).get("filename", "text_input")
-    if fname != "text_input":
+    if fname != "text_input" and not permanode_id:
         try:
             prev = graph.find_artifact_by_filename(get_neo4j(), fname, domain)
             # A caller that knows no path (an upload, an archive reindex, text
@@ -1457,8 +2045,8 @@ def ingest_content(
             context_header=ctx_header,
         )
 
-        # Contextual enrichment — LLM-generated situational summaries per chunk
-        if config.ENABLE_CONTEXTUAL_CHUNKS:
+        # Contextual enrichment — LLM-generated situational summaries per chunk.
+        if config.ENABLE_CONTEXTUAL_CHUNKS and not _DERIVED_HELD.get():
             try:
                 from core.utils.contextual import contextualize_chunks
                 chunks = contextualize_chunks(chunks, content, metadata)
@@ -1543,6 +2131,12 @@ def ingest_content(
     # Caller-supplied metadata cannot override tenant_id — that would let
     # an upload escape its own tenant scope at retrieval time.
     base_meta["tenant_id"] = get_tenant_id()
+    _hold_before_write(artifact_id, domain, base_meta)
+    if permanode_id:
+        base_meta["permanode_id"] = permanode_id
+        base_meta["reference_state"] = REFERENCE_CURRENT
+        if isinstance(sensitivity, str):
+            base_meta["sensitivity"] = sensitivity
 
     # Todo item 6 — artifacts ingested without a filename were all stored as
     # the literal name "text_input" (provenance unrecoverable, citations
@@ -1559,7 +2153,9 @@ def ingest_content(
         _derived = str(base_meta.get("title") or "").strip() or derive_title(content)
         if _derived:
             base_meta["filename"] = _derived
-            base_meta["title_derived"] = "true"
+            # The derived title is the filename above. A title_derived flag
+            # used to be stamped here and nothing read it. Values already
+            # stored in Chroma are left alone (no migration).
 
     # Phase 4.4 — stamp every chunk with the embedding model that will
     # actually compute its vector. Caller-supplied metadata cannot
@@ -1635,7 +2231,7 @@ def ingest_content(
     # corrections are Track B (recategorize). For domain=="conversations" this
     # naturally yields sub_category + tags only, satisfying the isolation
     # constraint without a special case.
-    if enrich:
+    if enrich and not _DERIVED_HELD.get():
         _existing_tags_json = base_meta.get("tags_json", "[]") or "[]"
         try:
             _has_tags = bool(json.loads(_existing_tags_json))
@@ -1708,6 +2304,7 @@ def ingest_content(
             # consistently regardless of how the chunks were produced.
             merged["chunk_level"] = "child"
             merged["parent_chunk_id"] = ""
+            _stamp_layout_embed(merged, doc_title)
             chunk_metadatas.append(merged)
     else:
         chunk_metadatas = []
@@ -1771,11 +2368,13 @@ def ingest_content(
 
     # upsert (not add): content-addressed chunk IDs make re-delivery of identical
     # content overwrite the same rows instead of duplicating them (idempotent).
+    record_embeddings = _record_embeddings(chunk_records)
+    assert_chunk_write_allowed(record_embeddings.get("embeddings"))
     collection.upsert(
         ids=chunk_ids,
         documents=chunk_documents,
         metadatas=chunk_metadatas,
-        **_record_embeddings(chunk_records),
+        **record_embeddings,
     )
 
     # Phase O.1 — stage: mark all chunks as pending so the retrieval gate
@@ -1836,10 +2435,17 @@ def ingest_content(
             client_source=base_meta.get("client_source", ""),
             external_id=base_meta.get("external_id", ""),
             source_kind=base_meta.get("source_kind", ""),
+            # Set in the create transaction, under the uniqueness constraint.
+            permanode_id=permanode_id,
+            reference_state=REFERENCE_CURRENT if permanode_id else None,
+            sensitivity=base_meta.get("sensitivity") if permanode_id else None,
         )
         artifact_created = True
+        node_props: dict[str, Any] = {}
         if base_meta.get("source_path"):
-            graph.set_artifact_properties(driver, artifact_id, {"source_path": base_meta["source_path"]})
+            node_props["source_path"] = base_meta["source_path"]
+        if node_props:
+            graph.set_artifact_properties(driver, artifact_id, node_props)
         # Phase O.1 — commit: flip Chroma chunks from pending → committed.
         # Non-fatal if this flip fails; IngestRecoveryJob will forward-commit.
         _flip_chunks_committed(collection, chunk_ids)
@@ -1942,6 +2548,15 @@ def ingest_content(
     except Exception as e:
         log_swallowed_error('app.services.ingestion', e)
         err_msg = str(e).lower()
+        if permanode_id and not artifact_created and _is_permanode_conflict(e):
+            # Another artifact took this id between the check above and the
+            # create. Nothing of this ingest committed in the graph; remove
+            # its staged vectors and answer with the artifact that holds the id.
+            logger.info("permanode %s taken concurrently; rolling back staged chunks", permanode_id)
+            _rollback_chromadb(chunk_ids, domain)
+            held = _held_permanode(permanode_id, domain)
+            if held is not None:
+                return held
         if "constraint" in err_msg and "content_hash" in err_msg:
             logger.info(f"Concurrent duplicate detected via constraint: {base_meta.get('filename', '?')}")
             _rollback_chromadb(chunk_ids, domain)

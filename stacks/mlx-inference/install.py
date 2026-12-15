@@ -44,9 +44,15 @@ HEAVY_MIN_GIB = 128
 DEFAULT_ALLOW = ("127.0.0.1", "::1", "192.168.5.1")
 O200K_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
 O200K_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"  # pragma: allowlist secret
-# serve.py writes "<iso time> <peer> \"<request line>\" <status> …"; servers
-# before the 2026-10-10 access log wrote the same without the time.
-REFUSED = re.compile(r'^(?:\S+Z )?(\S+) "[A-Z]+ [^"]*" 403\b', re.M)
+# A refused peer is a 403. serve.py now writes one JSON access record per line
+# ("peer" and "status"). Before that the line was "<iso time> <peer> \"<request
+# line>\" <status> …", and servers before the 2026-10-10 access log wrote the
+# same without the time. Both shapes still count.
+REFUSED = re.compile(
+    r'^(?:\S+Z )?(\S+) "[A-Z]+ [^"]*" 403\b'
+    r'|^(?=[^\n]*"status"\s*:\s*403\b)[^\n]*"peer"\s*:\s*"([^"]+)"',
+    re.M,
+)
 
 
 def say(msg: str = "") -> None:
@@ -226,7 +232,10 @@ def wait_ready(port: int, log: Path, minutes: float) -> str:
 
 
 def refused_peers(log_text: str) -> list[str]:
-    return sorted(set(REFUSED.findall(log_text)))
+    found = set()
+    for match in REFUSED.finditer(log_text):
+        found.update(group for group in match.groups() if group)
+    return sorted(found)
 
 
 def probe_from_container(port: int, log: Path) -> str:

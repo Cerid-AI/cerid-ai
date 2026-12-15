@@ -256,6 +256,9 @@ async def orchestrated_query(
     # included (14/14 answerable, 6/6 greetings on the live probe). With the KB
     # off there is no KB to correct, and the gate fires as before.
     external_results: Any = []
+    # Start before the await. A clock after `_query_external_sources` returns
+    # times only normalisation and judging, and misses the fetch itself.
+    ext_start = _time.monotonic()
     if _ext_on and crag_wants_external(
         kb_result, query, getattr(config, "RETRIEVAL_QUALITY_THRESHOLD", 0.6),
     ):
@@ -276,7 +279,6 @@ async def orchestrated_query(
         external_results = []
 
     # Separate any legacy external-tagged KB results and merge with real external
-    ext_start = _time.monotonic()
     kb_sources = []
     external_sources = []
     for r in kb_result.get("results", []):
@@ -288,6 +290,9 @@ async def orchestrated_query(
     # Normalize real external results to match frontend ExternalSourceResult shape.
     # A source's confidence is a constant, not a match to the question: it is
     # discounted, then the reranker scores the rows the way it scored the KB's.
+    from core.utils.time import utcnow_iso
+
+    fetched_at = utcnow_iso()
     fetched = []
     for raw in external_results:
         ev = ExternalEvidence.from_mapping(raw)
@@ -304,6 +309,8 @@ async def orchestrated_query(
             # RAG Phase 1.1 — best-effort provenance date (None when the
             # external connector result carries no publish/fetch timestamp).
             "created_at": raw.get("created_at") or raw.get("published_at"),
+            "fetched_at": fetched_at,
+            "published_at": ev.published_date or "",
         })
     accepted = await judge_external(query, fetched)
     external_sources.extend(accepted)
@@ -349,6 +356,11 @@ async def orchestrated_query(
         kb_sources = [r for r in kb_sources if id(r) in kept]
         memory_sources = [r for r in memory_sources if id(r) in kept]
         external_sources = [r for r in external_sources if id(r) in kept]
+
+    # KB-off hard-codes strategy "disabled" before this merge. Once external
+    # rows are what came back, name that path. A KB strategy and "error" stay.
+    if external_sources and kb_result.get("strategy") == "disabled":
+        kb_result["strategy"] = "external"
 
     # Build source_breakdown
     source_breakdown = {

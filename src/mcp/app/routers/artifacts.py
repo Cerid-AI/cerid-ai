@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 import config
@@ -131,6 +131,13 @@ def recategorize(
 
     # Stores moved and verified — now flip Neo4j last.
     domains = graph.recategorize_artifact(driver, artifact_id, new_domain)
+    # A derived-pass hold follows the artifact, so the sweep masks the right collection.
+    try:
+        from core.privacy.store import get_span_store
+
+        get_span_store().move_hold(artifact_id, new_domain)
+    except Exception as exc:  # noqa: BLE001 — the sweep reads the domain from the graph anyway
+        log_swallowed_error("app.routers.artifacts.recategorize_span_hold", exc)
 
     # Update taxonomy if sub_category or tags provided (tags_json built above,
     # alongside the Chroma metadata write, so both stores agree).
@@ -285,9 +292,26 @@ async def artifact_detail_endpoint(artifact_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _artifact_list_walls(request: Request, domain: str | None) -> dict[str, Any]:
+    """The consumer's domain scope for the artifact list. Naming a domain
+    outside it, or a read-locked one, is 403 rather than an empty page."""
+    from app.services.request_policy import build_request_context
+    from utils.domain_privacy import is_read_locked, locked_read_domains
+
+    client_id = request.headers.get("x-client-id", "gui")
+    allowed = build_request_context(client_id=client_id).allowed_domains_list()
+    if domain and ((allowed is not None and domain not in allowed) or is_read_locked(domain, client_id)):
+        raise HTTPException(
+            status_code=403,
+            detail={"retrieval_reason": "consumer_domain_restricted", "retrieval_skipped": True},
+        )
+    return {"domains": allowed, "exclude_domains": sorted(locked_read_domains(client_id))}
+
+
 @router.get("/artifacts")  # response-model-allowed: dynamic response (shape varies)
 async def list_artifacts_endpoint(
     response: Response,
+    request: Request,
     domain: str | None = Query(None, description="Filter by domain"),
     sub_category: str | None = Query(None, description="Filter by sub-category"),
     tag: str | None = Query(None, description="Filter by tag"),
@@ -299,11 +323,13 @@ async def list_artifacts_endpoint(
     offset: int = Query(0, ge=0, description="Pagination offset"),
     limit: int = Query(50, ge=1, le=500),
 ):
+    walls = _artifact_list_walls(request, domain)
     try:
         driver = get_neo4j()
         items = graph.list_artifacts(
             driver,
             domain=domain,
+            **walls,
             sub_category=sub_category,
             tag=tag,
             client_source=client_source,
@@ -321,6 +347,7 @@ async def list_artifacts_endpoint(
         total = graph.count_artifacts(
             driver,
             domain=domain,
+            **walls,
             sub_category=sub_category,
             tag=tag,
             client_source=client_source,

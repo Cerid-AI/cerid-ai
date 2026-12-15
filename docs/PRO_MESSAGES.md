@@ -81,27 +81,13 @@ Each message becomes part of a per-conversation artifact tagged with
 All parsing is local. The connector reads `chat.db` read-only; nothing
 is sent over the network.
 
-Messages are subject to a stricter retrieval policy than other sources:
-a dedicated **`sensitive_domain_retrieval`** opt-in must be turned on for
-chat content to surface in an answer, via `PATCH /settings`:
-
-```json
-{"sensitive_domain_retrieval": true}
-```
-
-`GET /settings` reports the current state under the same key. This toggle
-defaults to **off** and is independent of `private_mode` — raising or
-lowering the private-mode isolation level has no bearing on whether
-message content surfaces. If the toggle is off, the agent can tell you
-*that* a conversation exists and *who* it's with, but it will not quote
-message text or include it in the synthesized answer.
-
-This is intentional: messages are the most sensitive corpus most
-people own, and we don't want a casual question to splash a private
-conversation into the answer pane by default. (An earlier revision of
-this connector tied visibility to the `private_mode` level instead —
-that coupling was inverted, since *raising* privacy would *reveal* the
-data — and has been replaced by this standalone opt-in.)
+Messages are ordinary content, retrieved like any other domain
+(`~/dotfiles/docs/estate-classification.md`: content decides, never
+source). What is protected is a span, not the conversation: a key-PII or
+secret span inside a message (an SSN, a full account or card number, a
+password) is masked when it is ingested, its value goes to the protected
+span store, and every answer, embedding and cloud prompt sees only the
+mask token.
 
 ## Where the data lives on disk
 

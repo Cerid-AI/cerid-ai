@@ -37,6 +37,10 @@ class SourceItem:
     # An external row's stable identity (ExternalEvidence.guid). KB rows are
     # identified by artifact_id and chunk_id and carry none.
     guid: str = ""
+    # An external row's provenance dates: when Cerid fetched it, and when the
+    # source says it was published (empty when the source gives none).
+    fetched_at: str = ""
+    published_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -53,6 +57,10 @@ class SourceItem:
         }
         if self.guid:
             out["guid"] = self.guid
+        if self.fetched_at:
+            out["fetched_at"] = self.fetched_at
+        if self.published_at:
+            out["published_at"] = self.published_at
         return out
 
 

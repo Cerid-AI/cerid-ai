@@ -5,8 +5,9 @@
 
 PPTX (C2.5) — minimal text-frame extraction via ``python-pptx``. One
 ``--- Slide N ---`` block per slide; shape text and notes are
-concatenated. Legacy ``.ppt`` (CFB binary) is NOT supported by
-python-pptx — uploads are rejected with a clear 422.
+concatenated. Macro-enabled and slideshow packages (.docm, .xlsm,
+.pptm, .ppsx) are the same zip containers. Legacy binary .ppt, .doc,
+and .xls are read in ``app.parsers.legacy``.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from app.parsers._zip_safety import assert_safe_zip
 from app.parsers.registry import _MAX_TEXT_CHARS, logger, register_parser
 
 
-@register_parser([".docx"])
+@register_parser([".docx", ".docm"])
 def parse_docx(file_path: str) -> dict[str, Any]:
     assert_safe_zip(file_path)
 
@@ -57,12 +58,12 @@ def parse_docx(file_path: str) -> dict[str, Any]:
     text = "\n\n".join(parts)
     return {
         "text": text[:_MAX_TEXT_CHARS],
-        "file_type": "docx",
+        "file_type": Path(file_path).suffix.lstrip(".").lower() or "docx",
         "page_count": None,
     }
 
 
-@register_parser([".xlsx"])
+@register_parser([".xlsx", ".xlsm"])
 def parse_xlsx(file_path: str) -> dict[str, Any]:
     """Parse XLSX with header auto-detection and Markdown table formatting."""
     assert_safe_zip(file_path)
@@ -132,7 +133,7 @@ def parse_xlsx(file_path: str) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "text": text[:_MAX_TEXT_CHARS],
-        "file_type": "xlsx",
+        "file_type": Path(file_path).suffix.lstrip(".").lower() or "xlsx",
         "page_count": len(sheet_names),
         "row_count": total_rows,
     }
@@ -150,7 +151,7 @@ def parse_xlsx(file_path: str) -> dict[str, Any]:
     return result
 
 
-@register_parser([".pptx"])
+@register_parser([".pptx", ".pptm", ".ppsx"])
 def parse_pptx(file_path: str) -> dict[str, Any]:
     """Parse PPTX — concatenate shape text + speaker notes per slide.
 
@@ -207,24 +208,9 @@ def parse_pptx(file_path: str) -> dict[str, Any]:
     text = "\n\n".join(sections)
     return {
         "text": text[:_MAX_TEXT_CHARS],
-        "file_type": "pptx",
+        "file_type": Path(file_path).suffix.lstrip(".").lower() or "pptx",
         "page_count": slide_count,
         "slide_count": slide_count,
     }
 
 
-@register_parser([".ppt"])
-def parse_ppt(file_path: str) -> dict[str, Any]:
-    """Legacy ``.ppt`` (CFB binary) — unsupported; raise 422.
-
-    python-pptx only handles the OOXML ``.pptx`` format. Surfacing this
-    as a clear HTTP 422 lets the upload UI nudge the user to re-save as
-    .pptx rather than crashing inside the parser.
-    """
-    raise HTTPException(
-        status_code=422,
-        detail=(
-            f"Legacy .ppt format is not supported (file: '{Path(file_path).name}'). "
-            "Please convert to .pptx in PowerPoint or Keynote and re-upload."
-        ),
-    )

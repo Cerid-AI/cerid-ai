@@ -192,18 +192,42 @@ def get_domain_counts(driver) -> dict[str, Any]:
     }
 
 
+def _sources_taxonomy_domains() -> list[str]:
+    """Domains the Sources taxonomy may show.
+
+    ``owner_domains()`` is ``config.DOMAINS`` without operational corpora
+    (``anneal_*``, ``boardroom_*``, ``trading``). ``canary_client_domain`` is
+    not operational — a retrieval that names it still reaches it — but it is
+    client-internal, the same set the wiki browse view hides, and must not
+    reach this tree. Membership of ``operational_domains()`` is left as it is.
+    """
+    from app.db.neo4j.wiki import CLIENT_INTERNAL_DOMAINS  # noqa: PLC0415
+    from utils.domain_privacy import owner_domains  # noqa: PLC0415
+
+    hidden = CLIENT_INTERNAL_DOMAINS
+    return [name for name in owner_domains() if name not in hidden]
+
+
 def get_taxonomy(driver) -> dict[str, Any]:
-    """Return the full taxonomy tree from Neo4j (domains, sub-categories, tags)."""
+    """Return the owner taxonomy tree (domains, sub-categories, tags).
+
+    Domain, sub-category, and tag counts cover artifacts that belong to an
+    allowed domain. A tag used only by operational or client-internal
+    artifacts has no such row and is omitted.
+    """
+    allowed = _sources_taxonomy_domains()
     domains: dict[str, Any] = {}
     tags: list[dict[str, Any]] = []
 
     with driver.session() as session:
         result = session.run(
             "MATCH (d:Domain) "
+            "WHERE d.name IN $domains "
             "OPTIONAL MATCH (a:Artifact)-[:BELONGS_TO]->(d) "
             "RETURN d.name AS name, d.description AS description, d.icon AS icon, "
             "count(a) AS artifact_count "
-            "ORDER BY d.name"
+            "ORDER BY d.name",
+            domains=allowed,
         )
         for record in result:
             domains[record["name"]] = {
@@ -215,9 +239,11 @@ def get_taxonomy(driver) -> dict[str, Any]:
 
         result = session.run(
             "MATCH (sc:SubCategory)-[:BELONGS_TO]->(d:Domain) "
+            "WHERE d.name IN $domains "
             "OPTIONAL MATCH (a:Artifact)-[:CATEGORIZED_AS]->(sc) "
             "RETURN sc.label AS label, d.name AS domain, count(a) AS artifact_count "
-            "ORDER BY d.name, sc.label"
+            "ORDER BY d.name, sc.label",
+            domains=allowed,
         )
         for record in result:
             domain_name = record["domain"]
@@ -227,12 +253,18 @@ def get_taxonomy(driver) -> dict[str, Any]:
                     "artifact_count": record["artifact_count"],
                 })
 
+        # Count a tag only on artifacts that BELONGS_TO an allowed domain.
+        # A tag that only tags operational or client-internal artifacts
+        # produces no row and stays out of the top 200.
         result = session.run(
-            "MATCH (t:Tag) "
-            "OPTIONAL MATCH (a:Artifact)-[:TAGGED_WITH]->(t) "
-            "RETURN t.name AS name, count(a) AS usage_count "
-            "ORDER BY count(a) DESC "
-            "LIMIT 200"
+            "MATCH (a:Artifact)-[:TAGGED_WITH]->(t:Tag) "
+            "MATCH (a)-[:BELONGS_TO]->(d:Domain) "
+            "WHERE d.name IN $domains "
+            "WITH t, count(DISTINCT a) AS usage_count "
+            "RETURN t.name AS name, usage_count "
+            "ORDER BY usage_count DESC "
+            "LIMIT 200",
+            domains=allowed,
         )
         tags = [
             {"name": record["name"], "usage_count": record["usage_count"]}

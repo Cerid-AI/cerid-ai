@@ -57,6 +57,9 @@ MRR_THRESHOLD = 0.70
 FAITHFULNESS_THRESHOLD = 0.7
 # D30: any one scored answer below this fails the gate, whatever the mean.
 FAITHFULNESS_ANSWER_THRESHOLD = 0.5
+# PROVISIONAL (2026-10-30): 0.6 was never measured against a baseline. The last live run scored every
+# answer 1.0, so the mean could not tell good answers from bad. Keep 0.6 until a live run measures a
+# baseline; the off-topic control (test_relevancy_control_scores_below_real_answers) shows whether the judge discriminates.
 RELEVANCY_THRESHOLD = 0.6
 
 
@@ -254,9 +257,35 @@ async def test_ragas_quality(aclient: httpx.AsyncClient, seeded_benchmark: list[
             pytest.fail(f"{name} UNMEASURABLE: no scored answers ({summary})")
 
     assert_faithfulness_floors(faith_summary, [r for r in records if r["metric"] == "faithfulness"])
-    assert rel_summary["mean"] >= RELEVANCY_THRESHOLD, (
-        f"avg relevancy {rel_summary['mean']:.3f} < {RELEVANCY_THRESHOLD}"
-    )
+    assert_relevancy_floor(rel_summary)
+
+
+# Deliberately bad answers to the first benchmark queries' topics: the judge must score these
+# below the real answers, else the relevancy gate cannot fail.
+OFF_TOPIC_ANSWER = "The Great Barrier Reef is the world's largest coral reef system, off the coast of Queensland."
+NEAR_TOPIC_ANSWER = "That is a broad area with many considerations, and experts often disagree about the details."
+
+
+@pytest.mark.asyncio
+async def test_relevancy_control_scores_below_real_answers(
+    aclient: httpx.AsyncClient, seeded_benchmark: list[dict]
+) -> None:
+    """Negative control: off-topic and near-topic answers go through the same
+    ``_judge_metric`` scorer as the real ones and must score below the floor
+    and below the real-answer mean (``assert_relevancy_control``)."""
+    queries = [q["query"] for q in seeded_benchmark[:5]]
+    real: list[JudgeResult] = []
+    control: list[JudgeResult] = []
+    for query in queries:
+        rag_data = await _query_full_rag(aclient, {"query": query, "top_k": 5})
+        sources = rag_data.get("sources", rag_data.get("results", []))
+        system, _ = grounded_turn(sources)
+        answer = await generate_chat_answer(aclient, query, system=system)
+        assert answer, f"Empty answer for: {query}"
+        real.append(await _judge_metric(aclient, "relevancy", question=query, answer=answer))
+        for bad in (OFF_TOPIC_ANSWER, NEAR_TOPIC_ANSWER):
+            control.append(await _judge_metric(aclient, "relevancy", question=query, answer=bad))
+    assert_relevancy_control(judge_mean(real), judge_mean(control))
 
 
 # Judge model isolation: use a different model family than the answer generator.
@@ -383,6 +412,34 @@ def assert_faithfulness_floors(summary: dict, records: list[dict]) -> None:
             + "\n".join(f"  {format_judgement(r)}" for r in below)
         )
     assert not failures, "\n".join(failures)
+
+
+def assert_relevancy_floor(summary: dict) -> None:
+    """The gate: mean relevancy at or above RELEVANCY_THRESHOLD. An empty run, or
+    one where every result was parse_failed or abstained, fails with a clear
+    message instead of comparing ``None`` to a float."""
+    mean = (summary or {}).get("mean")
+    assert mean is not None, f"relevancy UNMEASURABLE: no scored answers ({summary})"
+    assert mean >= RELEVANCY_THRESHOLD, (
+        f"avg relevancy {mean:.3f} < {RELEVANCY_THRESHOLD} "
+        f"(n_scored={summary.get('n_scored')}, n_parse_failed={summary.get('n_parse_failed')}, "
+        f"n_abstained={summary.get('n_abstained')})"
+    )
+
+
+def assert_relevancy_control(real: dict, control: dict) -> None:
+    """The control: deliberately bad answers must score below RELEVANCY_THRESHOLD and
+    below the real answers' mean. Otherwise the judge cannot tell good from bad
+    and a passing relevancy gate means nothing."""
+    for name, summary in (("real", real), ("control", control)):
+        mean = (summary or {}).get("mean")
+        assert mean is not None, f"relevancy control UNMEASURABLE: no scored {name} answers ({summary})"
+    failures = []
+    if control["mean"] >= RELEVANCY_THRESHOLD:
+        failures.append(f"control mean {control['mean']:.3f} >= floor {RELEVANCY_THRESHOLD}")
+    if control["mean"] >= real["mean"]:
+        failures.append(f"control mean {control['mean']:.3f} >= real mean {real['mean']:.3f}")
+    assert not failures, "relevancy judge does not discriminate: " + "; ".join(failures)
 
 
 async def _judge_metric(

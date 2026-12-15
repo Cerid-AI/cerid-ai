@@ -7,17 +7,23 @@
  * Renders 3 canned queries for the installed pack. Clicking a query runs it
  * against /agent/query (via queryKB) scoped to the just-installed pack via
  * ``metadata_filter: { pack_id }`` so retrieval can't bleed into the rest of
- * the KB. The top result's filename + relevance score is rendered alongside
- * the answer so the user can verify provenance. "Continue to chat" calls the
+ * the KB. That route retrieves passages; it does not synthesize an answer
+ * unless the envelope actually carries one. A non-blank ``answer`` is shown
+ * under "Answer". Otherwise the top passage is shown as a "Source excerpt"
+ * and is never labelled an answer. The top result's filename + relevance
+ * score stays in a separate source row. "Continue to chat" calls the
  * completion callback so the wizard can advance.
  *
  * Design constraints:
  * - shadcn/ui + lucide icons only; no hex literals; no inline style={{}}
+ * - markdown via ReactMarkdown + remark-gfm, the same renderer chat and wiki use
  * - aria-live on loading state; keyboard-reachable buttons
  * - React 19 + tanstack-react-query (mutation per click)
  */
 
 import { useState, useCallback } from "react"
+import ReactMarkdown from "react-markdown"
+import remarkGfm from "remark-gfm"
 import { Button } from "@/components/ui/button"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Loader2, ChevronRight, MessagesSquare, Check, AlertCircle, FileText } from "lucide-react"
@@ -25,7 +31,21 @@ import { cn } from "@/lib/utils"
 import { RelevanceBar } from "@/components/ui/relevance-bar"
 import { queryKB } from "@/lib/api/kb"
 import type { KnowledgePackSummary } from "@/lib/api/knowledge-packs"
-import type { KBQueryResult } from "@/lib/types"
+import type { AgentQueryResponse, KBQueryResult } from "@/lib/types"
+
+/** Non-blank envelope answer. Retrieval text is never substituted for one. */
+function generatedAnswer(response: AgentQueryResponse): string | undefined {
+  const answer = typeof response.answer === "string" ? response.answer.trim() : ""
+  return answer.length > 0 ? answer : undefined
+}
+
+/** Top retrieved passage, else the assembled context. Not an answer. */
+function sourceExcerpt(response: AgentQueryResponse): string | undefined {
+  const top = response.results?.[0]?.content?.trim()
+  if (top) return top
+  const context = response.context?.trim()
+  return context || undefined
+}
 
 // ---------------------------------------------------------------------------
 // Per-pack canned demo queries
@@ -95,10 +115,11 @@ interface DemoQueriesPanelProps {
 
 interface QueryResult {
   query: string
-  answer: string
-  /** Top KB hit that produced ``answer`` — used to render source attribution
-   *  under the answer card. ``undefined`` when the response had no results
-   *  (e.g. the pack was empty or retrieval timed out into ``context`` only). */
+  /** Set only when the envelope carried a generated answer. */
+  answer?: string
+  /** Top passage, shown when ``answer`` is absent. */
+  excerpt?: string
+  /** Top KB hit — filename + relevance, separate from the answer or excerpt. */
   topSource?: KBQueryResult
 }
 
@@ -133,10 +154,15 @@ export function DemoQueriesPanel({ pack, onComplete }: DemoQueriesPanelProps) {
         },
       )
       const topResult = response.results?.[0]
-      const answer = topResult?.content
-        ?? response.context
-        ?? `Found ${response.total_results} result(s) — query your knowledge base for details.`
-      setResult({ query, answer, topSource: topResult })
+      const answer = generatedAnswer(response)
+      // A blank or missing answer is retrieval only. Do not present the chunk,
+      // the assembled context, or a "found N results" line as an answer.
+      setResult({
+        query,
+        answer,
+        excerpt: answer ? undefined : sourceExcerpt(response),
+        topSource: topResult,
+      })
     } catch {
       setQueryError("Query failed — the knowledge base may still be indexing. Try another question.")
     } finally {
@@ -218,28 +244,31 @@ export function DemoQueriesPanel({ pack, onComplete }: DemoQueriesPanelProps) {
         </div>
       )}
 
-      {/* Answer */}
-      {result && !loadingQuery && (
+      {/* Answer, or an honestly labelled source excerpt when none was generated. */}
+      {result && !loadingQuery && (result.answer || result.excerpt) && (
         <div
           className="rounded-lg border bg-card p-3"
           role="region"
-          aria-label="Query result"
+          aria-label={result.answer ? "Answer" : "Source excerpt"}
           aria-live="polite"
         >
           <p className="mb-1 text-label-xs font-medium uppercase tracking-wide text-muted-foreground/70">
-            Answer
+            {result.answer ? "Answer" : "Source excerpt"}
           </p>
-          <p className="text-xs leading-relaxed text-foreground line-clamp-6">
-            {result.answer}
-          </p>
+          <div className="prose prose-sm dark:prose-invert max-w-none text-xs leading-relaxed line-clamp-6 text-foreground [&_p]:my-1">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              {result.answer ?? result.excerpt ?? ""}
+            </ReactMarkdown>
+          </div>
 
           {/* Source attribution — filename + relevance bar.
               Mirrors the main chat's ``SourceAttribution`` (card variant) at
-              a compact one-line scale so the wizard step stays under fold. */}
+              a compact one-line scale so the wizard step stays under fold.
+              Kept apart from the answer or excerpt body. */}
           {result.topSource && (
             <div
               className="mt-2 flex items-center gap-1.5 border-t pt-2 text-xs text-muted-foreground"
-              aria-label="Source for this answer"
+              aria-label={result.answer ? "Source for this answer" : "Source"}
             >
               <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span className="min-w-0 truncate font-medium text-foreground">
@@ -251,6 +280,12 @@ export function DemoQueriesPanel({ pack, onComplete }: DemoQueriesPanelProps) {
             </div>
           )}
         </div>
+      )}
+
+      {result && !loadingQuery && !result.answer && !result.excerpt && (
+        <p className="text-center text-xs text-muted-foreground" role="status">
+          No matching passage in this pack.
+        </p>
       )}
 
       {/* Error */}

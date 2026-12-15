@@ -4,12 +4,19 @@
 """Shared test fixtures and dependency stubs for cerid-ai tests."""
 
 import contextlib
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+
+# onnxruntime's event uploader thread can outlive static teardown and abort the
+# run at exit (libc++ recursive_mutex) after every test has passed.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+# A fixed span-id key, so span ids in assertions are reproducible.
+os.environ.setdefault("CERID_SPAN_KEY", "test-span-key")
 
 # Add src/mcp to path so imports work
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -42,6 +49,17 @@ def _isolate_forget_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_collection_count_cache(monkeypatch):
+    """The query agent caches each collection's document count for a TTL, and
+    an empty count makes retrieval skip that collection. A test that queried a
+    double whose count() is 0 left real domains skipped for every later test
+    in the run, so each test starts with an empty cache."""
+    query_agent = sys.modules.get("core.agents.query_agent")
+    if query_agent is not None:
+        monkeypatch.setattr(query_agent, "_collection_count_cache", {})
+
+
+@pytest.fixture(autouse=True)
 def _declare_loopback_bind(monkeypatch):
     """A test process serves nothing on the network; say so.
 
@@ -55,6 +73,22 @@ def _declare_loopback_bind(monkeypatch):
 
     if "CERID_BIND_ADDR" not in os.environ:
         monkeypatch.setenv("CERID_BIND_ADDR", "127.0.0.1")
+
+
+@pytest.fixture(autouse=True)
+def _pinned_serving_embedder(monkeypatch):
+    """Chunk writes are refused unless nomic serves; the code default is not nomic.
+
+    Tests that write chunks use fakes and are not about the guard. A test that
+    is about the guard sets ``EMBEDDING_MODEL`` itself.
+    """
+    import config as _config
+    from core.utils import embeddings as _emb
+
+    monkeypatch.setattr(_config, "EMBEDDING_MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    _emb._reset_serving_version_cache_for_testing()
+    yield
+    _emb._reset_serving_version_cache_for_testing()
 
 
 # ---------------------------------------------------------------------------
@@ -345,3 +379,71 @@ def unresolvable_swift_helper(monkeypatch):
         monkeypatch.setattr(module, "_resolve_helper_path", lambda: None)
 
     return _apply
+
+
+@pytest.fixture(autouse=True)
+def _span_registry_assumed_ready(request, monkeypatch):
+    """An unusable span registry is a system fault that keeps text off the cloud
+    and holds derived passes. Tests not about the registry run as if it were
+    usable; a test marked ``real_registry`` sees the real state."""
+    if request.node.get_closest_marker("real_registry"):
+        return
+    from core.privacy import registry
+
+    real = registry.known_values
+
+    def usable(path=None):
+        state = real(path)
+        return state if state.ready else registry.KnownValues(state.key or "test-span-key", ready=True)
+
+    monkeypatch.setattr(registry, "known_values", usable)
+
+
+@pytest.fixture
+def span_store_env(tmp_path, monkeypatch):
+    """A protected span store in a temp DATA_DIR, with a field-encryption key."""
+    from cryptography.fernet import Fernet
+
+    from core.privacy.store import get_span_store, reset_span_store
+    from utils.encryption import reset_encryptor
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CERID_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    reset_encryptor()
+    reset_span_store()
+    _seed_test_registry()
+    yield get_span_store()
+    reset_span_store()
+    reset_encryptor()
+    from core.privacy.registry import reset_cache
+
+    reset_cache()
+
+
+# Fake values the span tests mask: masking matches registered values only.
+TEST_REGISTRY = (
+    ("ssn", "123-45-6789"),
+    ("tax-id", "98-7654321"),
+    ("secret", "hunter22-very-long-secret"),
+    ("dob", "1990-01-02"),
+    ("pin", "4827"),
+)
+
+
+def _seed_test_registry() -> None:
+    from core.privacy.registry import register, reset_cache
+
+    reset_cache()
+    for kind, value in TEST_REGISTRY:
+        register([value], kind, source="test")
+
+
+@pytest.fixture
+def span_registry(tmp_path, monkeypatch):
+    """A temp DATA_DIR whose registry holds ``TEST_REGISTRY`` (no span store keys)."""
+    from core.privacy.registry import reset_cache
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    _seed_test_registry()
+    yield tmp_path
+    reset_cache()

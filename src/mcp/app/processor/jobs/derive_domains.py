@@ -146,8 +146,10 @@ def _pick_top_tags(weights: dict[str, float]) -> list[str]:
 class DeriveDomainsJob(BaseJob):
     """Nightly job: derive domain fields on every Entity node.
 
-    Idempotent: each run is a full-snapshot overwrite — deterministic
-    tie-breaks make repeated runs converge to identical writes.
+    Idempotent at the write: a matched entity is SET only when one of the
+    five derived values differs (null-safe), and an orphan REMOVE runs only
+    while one of those values is still present. Tie-breaks keep the derived
+    values stable, so a second run over unchanged data writes nothing.
     """
 
     job_type = "derive_domains"
@@ -329,23 +331,38 @@ class DeriveDomainsJob(BaseJob):
         if not rows:
             return 0
         now = datetime.now(timezone.utc).isoformat()
+        # `<>` is null when either side is null, so a bare comparison would
+        # skip null→value and value→null. domain_mix, domain_salience, and
+        # top_tags are JSON strings; compare that stored form. The timestamp
+        # is not compared — it is stamped only on rows this guard lets through.
         cypher = """
             UNWIND $rows AS r
             MATCH (e:Entity {canonical_id: r.cid})
+            WHERE coalesce(e.primary_domain <> r.primary_domain,
+                           (e.primary_domain IS NULL) <> (r.primary_domain IS NULL))
+               OR coalesce(e.domain_mix <> r.domain_mix,
+                           (e.domain_mix IS NULL) <> (r.domain_mix IS NULL))
+               OR coalesce(e.domain_salience <> r.domain_salience,
+                           (e.domain_salience IS NULL) <> (r.domain_salience IS NULL))
+               OR coalesce(e.top_tags <> r.top_tags,
+                           (e.top_tags IS NULL) <> (r.top_tags IS NULL))
+               OR coalesce(e.primary_subcategory <> r.primary_subcategory,
+                           (e.primary_subcategory IS NULL) <> (r.primary_subcategory IS NULL))
             SET e.primary_domain     = r.primary_domain,
                 e.domain_mix         = r.domain_mix,
                 e.domain_salience    = r.domain_salience,
                 e.top_tags           = r.top_tags,
                 e.primary_subcategory = r.primary_subcategory,
                 e.domains_updated_at = $now
+            RETURN count(e) AS n
         """
         written = 0
         try:
             with driver.session() as session:
                 for i in range(0, len(rows), _WRITE_BATCH):
                     batch = rows[i : i + _WRITE_BATCH]
-                    session.run(cypher, rows=batch, now=now)
-                    written += len(batch)
+                    record = session.run(cypher, rows=batch, now=now).single()
+                    written += int(record["n"]) if record else 0
         except (OSError, RuntimeError, ValueError) as exc:
             log_swallowed_error("derive_domains._write_updates", exc)
         return written
@@ -354,19 +371,27 @@ class DeriveDomainsJob(BaseJob):
         if not orphan_ids:
             return 0
         now = datetime.now(timezone.utc).isoformat()
+        # A second pass over an orphan that already lacks the five derived
+        # properties must not touch the node or bump domains_updated_at.
         cypher = """
             UNWIND $ids AS cid
             MATCH (e:Entity {canonical_id: cid})
+            WHERE e.primary_domain IS NOT NULL
+               OR e.domain_mix IS NOT NULL
+               OR e.domain_salience IS NOT NULL
+               OR e.top_tags IS NOT NULL
+               OR e.primary_subcategory IS NOT NULL
             REMOVE e.primary_domain, e.domain_mix, e.domain_salience, e.top_tags, e.primary_subcategory
             SET e.domains_updated_at = $now
+            RETURN count(e) AS n
         """
         removed = 0
         try:
             with driver.session() as session:
                 for i in range(0, len(orphan_ids), _WRITE_BATCH):
                     batch = orphan_ids[i : i + _WRITE_BATCH]
-                    session.run(cypher, ids=batch, now=now)
-                    removed += len(batch)
+                    record = session.run(cypher, ids=batch, now=now).single()
+                    removed += int(record["n"]) if record else 0
         except (OSError, RuntimeError, ValueError) as exc:
             log_swallowed_error("derive_domains._write_orphan_removes", exc)
         return removed

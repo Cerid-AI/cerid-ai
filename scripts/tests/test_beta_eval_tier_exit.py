@@ -55,6 +55,10 @@ def _run(tmp_path: Path, recall_exit: int, pytest_exit: int, recall_output: str 
         "report_section() { :; }\n"
         "skip_tier_mcp_unreachable() { :; }\n"
         "mcp_network_or_skip() { echo stubnet; }\n"
+        # The tier calls beta_docker_env before `docker run` and expands
+        # ${BETA_DOCKER_ENV[@]}. bash 3.2 with `set -u` rejects an empty array,
+        # and the real helper always inserts at least -e CERID_API_KEY.
+        "beta_docker_env() { BETA_DOCKER_ENV=(-e CERID_API_KEY); }\n"
         "RUN_EVAL=true\n"
         "BETA_MCP_CONTAINER=stub-mcp\n"
         f'SCRIPT_DIR="{tmp_path / "beta"}"\n'

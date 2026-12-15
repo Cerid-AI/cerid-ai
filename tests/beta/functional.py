@@ -180,8 +180,13 @@ def test_f20_fetch_settings(client: httpx.Client) -> None:
 
 
 @pytest.mark.p1
-def test_f21_update_setting(client: httpx.Client) -> None:
-    """F-21: PATCH /settings with a valid field succeeds."""
+def test_f21_update_setting(client: httpx.Client, settings_restore: None) -> None:
+    """F-21: PATCH /settings with a valid field succeeds.
+
+    ``settings_restore`` puts user/settings.json back, including updated_at,
+    after this write. The value is not left on the shared document.
+    """
+    del settings_restore
     resp = client.patch("/settings", json={"enable_feedback_loop": True})
     assert resp.status_code == 200
 

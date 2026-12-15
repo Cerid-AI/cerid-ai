@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_APP_VERSION: ${VITE_APP_VERSION:-}
     container_name: cerid-web
     ports:
       - "${CERID_BIND_ADDR:-127.0.0.1}:${CERID_PORT_GUI:-3000}:80"
@@ -14,6 +16,14 @@ services:
       # window.__ENV__) so browser/remote-client calls carry X-API-Key when auth
       # is on. Falls back to CERID_API_KEY from .env; empty = no-auth local use.
       - VITE_CERID_API_KEY=${VITE_CERID_API_KEY:-${CERID_API_KEY:-}}
+      # Frontend Sentry. Empty leaves the production build on the local
+      # POST /api/mcp/client-errors log. Set in .env and recreate the
+      # container to ship browser errors to the cerid-ai-web project.
+      - VITE_SENTRY_DSN_WEB=${VITE_SENTRY_DSN_WEB:-}
+      # Same rule as the root compose file: explicit wins, else pyproject.toml.
+      - VITE_APP_VERSION=${VITE_APP_VERSION:-}
+    volumes:
+      - ../../pyproject.toml:/etc/cerid/pyproject.toml:ro
     networks:
       - llm-network
     restart: unless-stopped

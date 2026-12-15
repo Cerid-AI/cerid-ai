@@ -210,9 +210,11 @@ BACKGROUND_STAGES = (
 )
 
 
-# First-pass inbox classification. The provider resolver forces the local
-# backend unless PROVIDER_STAGE_<NAME> is set. Easy mail must not follow a
-# cloud-first profile onto a cloud model.
+# First-pass inbox classification: the local rungs of the classification
+# ladder (core.agents.inbox_actions.CLASSIFICATION_LADDER). The provider
+# resolver keeps them on the local backend unless PROVIDER_STAGE_<NAME> is set,
+# so the ladder climbs local before cloud whatever the profile. This is the
+# inference ladder, not a privacy rule: a cloud call masks key-PII spans.
 LOCAL_FIRST_STAGES = frozenset({
     "inbox_triage",
     "inbox_triage_review",
@@ -224,17 +226,15 @@ CLOUD_ESCALATION_STAGES = frozenset({
     "inbox_triage_draft",
 })
 
-# Every stage that carries mail. A local failure on one of these is the
-# stage's outcome: internal_llm does not re-send the body to OpenRouter
-# unless CERID_INBOX_CLOUD_FALLBACK=true.
+# Every stage that carries mail. Like every stage, a local failure may fall
+# back to the cloud with its key-PII spans masked.
 INBOX_STAGES = LOCAL_FIRST_STAGES | CLOUD_ESCALATION_STAGES
 
 # Stages that never leave the machine: forced to the local backend whatever
 # the profile, a PROVIDER_STAGE pin or a call override says, and a local
-# failure is the outcome (no cloud fallback, no opt-in flag). The forget
-# assistant reads what the user wants forgotten; the external-query rewrite reads
-# a personal question in order to keep it from leaving.
-PRIVATE_LOCAL_STAGES = frozenset({"forget_assist", "external_query_generalize"})
+# failure is the outcome (no cloud fallback, no opt-in flag). The external-query
+# rewrite reads a question in order to keep its key-PII spans from leaving.
+PRIVATE_LOCAL_STAGES = frozenset({"external_query_generalize"})
 
 # The same work, sent to the cloud only after the user consented to it on
 # that request. Never under the local-only profile.

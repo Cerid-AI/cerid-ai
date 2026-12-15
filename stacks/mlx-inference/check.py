@@ -60,6 +60,7 @@ def cos(a, b):
 code, raw = call("/")
 status = json.loads(raw) if code == 200 else {}
 check("GET / reports the catalog", code == 200 and not status.get("load_errors"), json.dumps(status.get("load_errors", {})))
+check("GET / reports the GPU loop stepping", status.get("status") == "ok", json.dumps(status.get("gpu_loop", {})))
 if code != 200:
     print("FAILURES:", failures)
     sys.exit(1)

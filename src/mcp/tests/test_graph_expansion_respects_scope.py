@@ -70,8 +70,7 @@ async def test_a_walled_consumer_gets_no_related_row_outside_its_wall(graph_brin
 
 @pytest.mark.asyncio
 async def test_an_unscoped_query_gets_no_related_row_from_a_hidden_domain(graph_brings, monkeypatch):
-    monkeypatch.setattr("core.agents.query_agent.sensitive_domains_opted_in", lambda: False)
-    graph_brings("imessage")
+    graph_brings("key_pii")
 
     result = await _ask(context_sources=KB_ONLY)
 

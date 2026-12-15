@@ -56,7 +56,7 @@ async def test_six_concurrent_agent_query_all_succeed():
 async def test_memory_extract_p99_under_10s():
     """F-AUTO-03: /sdk/v1/memory/extract p99 must be < 10s."""
     import time
-    headers = {"X-Client-ID": f"test-mem-{uuid.uuid4().hex[:8]}", "Content-Type": "application/json", **_auth_headers()}
+    headers = {"X-Client-ID": "slo-harness", "Content-Type": "application/json", **_auth_headers()}
     sample = (
         "We decided to use PostgreSQL over MySQL for the project because of better JSON support. "
         "The project deadline is next Friday. "

@@ -38,8 +38,8 @@ from core.utils.swallowed import log_swallowed_error
 from core.utils.text import STOPWORDS as _STOPWORDS
 from core.utils.text import WORD_RE as _WORD_RE
 from utils.domain_privacy import (
+    names_read_locked,
     owner_domains,
-    sensitive_domains_opted_in,
     visible_domains,
 )
 from utils.folder_privacy import (
@@ -134,7 +134,7 @@ def _format_chroma_result(
         or metadata.get("ingested_at")
         or None
     )
-    return {
+    formatted = {
         "content": content,
         "relevance": round(relevance, 4),
         "artifact_id": metadata.get("artifact_id", ""),
@@ -179,7 +179,15 @@ def _format_chroma_result(
         # reader. Empty dict when the document carried nothing custom.
         "metadata": _custom_metadata(metadata),
         **version_fields(metadata),
+        **ranking_fields(metadata),
     }
+    reference_state = str(metadata.get("reference_state") or "")
+    if reference_state:
+        formatted["reference_state"] = reference_state
+    permanode_held = str(metadata.get("permanode_id") or "")
+    if permanode_held:
+        formatted["permanode_id"] = permanode_held
+    return formatted
 
 
 # Keys ``_format_chroma_result`` already projects, plus the ones ingestion and
@@ -201,7 +209,18 @@ _PROJECTED_METADATA_KEYS = frozenset({
     "embedding_model", "embedding_model_version", "title_derived",
     "valid_from", "valid_to", "superseded_by", "superseded_valid_to", "lineage_id", "version",
     "version_closed", "source_path",
+    "permanode_id", "reference_state", "claim_id", "cited_at", "sensitivity",
 })
+
+# Ranking fields a caller stamped at ingest (its repo signature, importance
+# and event time), lifted onto each result and source so it can rank in Cerid.
+RANKING_FIELDS = ("repo_sig", "importance", "ts")
+
+
+def ranking_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """The ranking fields ``row`` carries; absent ones stay absent, never empty."""
+    return {k: row[k] for k in RANKING_FIELDS if row.get(k) not in (None, "")}
+
 
 # Internal namespaces. ``cerid_`` is the two-store commit protocol's own state
 # (``cerid_state``, ``cerid_pending_at``, ``cerid_recovery_correlation_key``);
@@ -721,12 +740,10 @@ async def multi_domain_query(
 
     # M-PRIV chokepoint. Every retrieval path reaches Chroma through this
     # function — the main scan, decomposed sub-queries, the adjacent-domain
-    # bleed, graph seeds and Self-RAG re-retrieval — so the sensitive-domain
-    # opt-in is enforced once at the door instead of by each caller
-    # remembering to ask. Do not hoist this into the callers.
-    domains = visible_domains(
-        list(domains), include_sensitive=sensitive_domains_opted_in(),
-    ) or []
+    # bleed, graph seeds and Self-RAG re-retrieval — so the key_pii read lock
+    # is enforced once at the door instead of by each caller remembering to
+    # ask. Do not hoist this into the callers.
+    domains = visible_domains(list(domains)) or []
     if not domains:
         return []
 
@@ -1439,7 +1456,8 @@ def vetted_by_cross_encoder(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     while no row that answered a question scored below 0.44. Rows past its
     candidate window count as scored 0 (see reranker.rerank); kept, they took
     the rejected rows' slots. With no cross-encoder score anywhere (LLM leg,
-    reranking off, a single row) nothing is dropped.
+    reranking off, a one-row KB batch) nothing is dropped. External rows opt
+    into scoring that one-row batch, so a source constant can fall under the floor.
     """
     if not any(r.get("rerank_score") is not None for r in rows):
         return rows
@@ -1565,6 +1583,8 @@ async def rerank_results(
     results: list[dict[str, Any]],
     query: str,
     use_reranking: bool = True,
+    *,
+    score_single: bool = False,
 ) -> list[dict[str, Any]]:
     """Rerank results using the configured strategy.
 
@@ -1589,12 +1609,12 @@ async def rerank_results(
             from core.retrieval.reranker import _session
             if _session is not None:
                 logger.debug("RERANK_PREFER_LOCAL: overriding llm → cross_encoder")
-                return await _rerank_cross_encoder(results, query)
+                return await _rerank_cross_encoder(results, query, score_single=score_single)
         except (ImportError, AttributeError):
             pass  # Fall through to configured mode
 
     if mode == "cross_encoder":
-        return await _rerank_cross_encoder(results, query)
+        return await _rerank_cross_encoder(results, query, score_single=score_single)
     if mode == "llm":
         return await _rerank_llm(results, query)
     # mode == "none" or unknown — preserve vector order. Absence of a
@@ -1605,6 +1625,8 @@ async def rerank_results(
 async def _rerank_cross_encoder(
     results: list[dict[str, Any]],
     query: str,
+    *,
+    score_single: bool = False,
 ) -> list[dict[str, Any]]:
     """Rerank via cross-encoder. Workstream E Phase E.6.4 routes through
     the GPU sidecar when auto-detection picks ``fastembed-sidecar`` and
@@ -1635,8 +1657,12 @@ async def _rerank_cross_encoder(
         from core.retrieval.reranker import rerank as ce_rerank
 
         loop = asyncio.get_running_loop()
+        # Pass the flag only when it is on. The default call stays
+        # ``rerank(query, results)`` so test doubles with that signature
+        # keep working; a one-row external batch is the caller that opts in.
+        score = functools.partial(ce_rerank, score_single=True) if score_single else ce_rerank
         with span("retrieval.rerank", "cross_encoder", k=len(results)):
-            reranked = await loop.run_in_executor(None, ce_rerank, query, results)
+            reranked = await loop.run_in_executor(None, score, query, results)
         _rerank_served_leg.set("onnx")
         _record_in_process_rerank(served=True)
         return reranked
@@ -2191,6 +2217,9 @@ def _format_table_provenance(fields: dict[str, Any]) -> str:
     return "[" + " | ".join(parts) + "]"
 
 
+FILE_NO_LONGER_CURRENT = "The file is no longer current."
+
+
 def assemble_context(
     results: list[dict[str, Any]],
     max_chars: int = 14000,
@@ -2243,6 +2272,9 @@ def assemble_context(
         note = history_note(result)
         if note:
             content = f"{content}\n{note}"
+        reference_state = str(result.get("reference_state") or "")
+        if reference_state == "gone":
+            content = f"{content}\n{FILE_NO_LONGER_CURRENT}"
         content_len = len(content)
 
         if char_count + content_len > max_chars:
@@ -2268,7 +2300,10 @@ def assemble_context(
             # its own metadata. Absent (not ``{}``) when the document carried
             # nothing custom, matching the table-fields rule beside it.
             **({"metadata": result["metadata"]} if result.get("metadata") else {}),
+            **ranking_fields(result),
             **({"history": result["history"]} if result.get("history") else {}),
+            **({"reference_state": reference_state} if reference_state else {}),
+            **({"citation": FILE_NO_LONGER_CURRENT} if reference_state == "gone" else {}),
             # AF-059 — tabular provenance onto citations; absent (not
             # defaulted) for non-tabular sources so the shape stays honest.
             **table_fields,
@@ -2624,11 +2659,8 @@ async def _augment_with_hype(
             return results
 
         # Build the list of base collections from the effective domains, under
-        # the same sensitive-domain gate the content path applies.
-        _domains = visible_domains(
-            list(domains) if domains else owner_domains(),
-            include_sensitive=sensitive_domains_opted_in(),
-        ) or []
+        # the same read lock the content path applies.
+        _domains = visible_domains(list(domains) if domains else owner_domains()) or []
 
         # Embed query once and take the first row. The rows are float32
         # ndarrays, and Chroma rejects a list of numpy scalars, so convert
@@ -2971,6 +3003,25 @@ async def _agent_query_impl(
         RAG_CONVERSATIONS_POLICY,
     )
 
+    # key_pii is read only under the caller's own key_pii_domains grant, the
+    # GUI and an unrestricted caller included. Naming it without the grant is
+    # refused rather than narrowed; an unnamed query loses it at the door.
+    if names_read_locked(domains):
+        logger.info("Read-locked domain named without its grant: %s", domains)
+        return {
+            "context": "",
+            "sources": [],
+            "confidence": 0.0,
+            "domains_searched": [],
+            "total_results": 0,
+            "token_budget_used": 0,
+            "graph_results": 0,
+            "results": [],
+            "retrieval_skipped": True,
+            "retrieval_reason": "consumer_domain_restricted",
+            "surface_route": _surface_route,
+        }
+
     # Semantic cache early-return — check before any retrieval work.
     # Scope is captured from the INCOMING domain filter (the consumer-visible
     # contract) before follow-up prioritization / adaptive gating mutate it.
@@ -3094,16 +3145,15 @@ async def _agent_query_impl(
                 "surface_route": _surface_route,
             }
 
-    # M-PRIV: resolve the sensitive-domain opt-in here as well as at the
-    # multi_domain_query door, so `domains_searched` reports what was really
-    # scanned rather than what the caller asked for. "All domains" is expanded
-    # first — the filter can only subtract from an explicit list.
+    # M-PRIV: resolve the read lock here as well as at the multi_domain_query
+    # door, so `domains_searched` reports what was really scanned rather than
+    # what the caller asked for. "All domains" is expanded first — the filter
+    # can only subtract from an explicit list.
     _visible = visible_domains(
         list(effective_domains) if effective_domains is not None else owner_domains(),
-        include_sensitive=sensitive_domains_opted_in(),
     ) or []
     if not _visible:
-        logger.info("Sensitive-domain filter removed all requested domains")
+        logger.info("The read lock removed all requested domains")
         return {
             "context": "",
             "sources": [],
@@ -3114,7 +3164,7 @@ async def _agent_query_impl(
             "graph_results": 0,
             "results": [],
             "retrieval_skipped": True,
-            "retrieval_reason": "sensitive_domain_restricted",
+            "retrieval_reason": "consumer_domain_restricted",
             "surface_route": _surface_route,
         }
     effective_domains = _visible
@@ -3206,12 +3256,11 @@ async def _agent_query_impl(
     # The domains this caller may read, for the surfaces that add rows after
     # the scoped scan (the wiki page, graph expansion): the strict scope, or
     # else the domains it searched plus the consumer's wall (or every owner
-    # domain) minus the sensitive ones it has not opted into.
+    # domain) minus the read-locked ones.
     _readable = set(effective_domains or [])
     if not strict_domains:
         _readable |= set(visible_domains(
             list(allowed_domains) if allowed_domains is not None else owner_domains(),
-            include_sensitive=sensitive_domains_opted_in(),
         ) or [])
 
     if ENABLE_SURFACE_BIASED_RETRIEVAL and _surface_route.get("intent") == "compiled_summary" and as_of is None:

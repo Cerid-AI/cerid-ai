@@ -7,6 +7,7 @@
 # Startup order (enforced via depends_on healthcheck conditions):
 #
 #   1. Infrastructure: neo4j, chromadb, redis  (no dependencies, start in parallel)
+#      redis-exporter: Redis metrics           (waits for redis)
 #      rspamd:         inbox spam scan         (no dependencies; the API tolerates it down)
 #   2. MCP Server:     core API                (waits for neo4j, chromadb, redis)
 #   3. Cerid Web:      React frontend          (waits for mcp-server)
@@ -59,13 +60,19 @@ services:
     # Direct upgrade from 5.26 is supported (no intermediate version, no
     # store-format change between 4.4 and 2026.x; existing databases
     # default to Cypher 5 on first 2026.x boot — backward compatible).
-    image: neo4j:2026.09.0-community
+    image: neo4j:2026.10.1-community
     ports:
       - "127.0.0.1:${CERID_PORT_NEO4J:-7474}:7474"
       - "127.0.0.1:${CERID_PORT_NEO4J_BOLT:-7687}:7687"
     volumes:
-      - ./stacks/infrastructure/data/neo4j:/data
-      - ./stacks/infrastructure/data/neo4j-logs:/logs
+      - ${CERID_DATA_ROOT:-./stacks/infrastructure/data}/neo4j:/data
+      # File logs (neo4j.log, debug.log, …), not the store. The telemetry
+      # plane reads ${HOME}/Library/Logs/cerid-neo4j. Same bind in
+      # stacks/infrastructure/docker-compose.yml — absolute, so the two
+      # startup directories cannot drift. Create the directory before `up`
+      # or Docker creates it root-owned. Neo4j file-log rotation is unset;
+      # the estate copy-and-truncate job turns these files over.
+      - ${HOME}/Library/Logs/cerid-neo4j:/logs
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
       # Plugin name is the FULL form on calver — `gds` short form was
@@ -127,7 +134,7 @@ services:
       # `scripts/snapshot-chroma-volume.sh` before `docker compose pull
       # chromadb && docker compose up -d chromadb`. See
       # docs/DEPENDENCY_UPGRADES.md § ChromaDB Phase 3.
-      - ./stacks/infrastructure/data/chroma:/data
+      - ${CERID_DATA_ROOT:-./stacks/infrastructure/data}/chroma:/data
     environment:
       - ANONYMIZED_TELEMETRY=false
       - CHROMA_ANONYMIZED_TELEMETRY=false
@@ -141,7 +148,7 @@ services:
       resources:
         limits:
           cpus: '2.0'
-          memory: 1G
+          memory: 2G
     healthcheck:
       # chromadb 1.x ships a near-distroless image (no curl, wget, python,
       # nc). Only bash is available, so we issue HTTP/1.0 manually via
@@ -161,11 +168,11 @@ services:
   redis:
     container_name: ai-companion-redis
     logging: *default-logging
-    image: redis:8.10.2-alpine
+    image: redis:8.12.0-alpine
     ports:
       - "127.0.0.1:${CERID_PORT_REDIS:-6379}:6379"
     volumes:
-      - ./stacks/infrastructure/data/redis:/data
+      - ${CERID_DATA_ROOT:-./stacks/infrastructure/data}/redis:/data
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env} --maxmemory 1gb --maxmemory-policy allkeys-lru
@@ -184,18 +191,58 @@ services:
       retries: 3
       start_period: 10s
 
-  # Inbox spam scan for Pro triage. The API reaches it as http://rspamd:11333
-  # (CERID_RSPAMD_URL); nothing on the host needs the port, so none is
-  # published. Until 2026-10-05 this ran from stacks/rspamd on its own compose
-  # project, published on the host's loopback only — which inside
-  # ai-companion-mcp is the container's own loopback, so every scan was
-  # refused. local.d turns off the modules that query other hosts, and the
-  # client sends Settings: groups_disabled on each /checkv2. mcp-server does
-  # not depend_on it: triage continues on headers and phrases when it is down.
+  # Prometheus text metrics for Redis. Host publish is loopback only.
+  # REDIS_PASSWORD is the same required compose variable redis and
+  # mcp-server already use, and it stays out of REDIS_ADDR. The image
+  # listens on :9121, so REDIS_EXPORTER_WEB_LISTEN_ADDRESS stays unset.
+  redis-exporter:
+    container_name: ai-companion-redis-exporter
+    logging: *default-logging
+    image: oliver006/redis_exporter:v1.99.0-alpine
+    ports:
+      - "127.0.0.1:${CERID_PORT_REDIS_EXPORTER:-9121}:9121"
+    environment:
+      - REDIS_ADDR=redis://ai-companion-redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - llm-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9121/metrics"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Inbox spam scan for Pro triage. The API reaches the scanner as
+  # http://rspamd:11333 (CERID_RSPAMD_URL). The scan port is not published.
+  # The controller on 11334 serves /metrics and is published on the host's
+  # loopback only (never CERID_BIND_ADDR, which may be 0.0.0.0). Until
+  # 2026-10-05 this ran from stacks/rspamd on its own compose project,
+  # published on the host's loopback only — which inside ai-companion-mcp
+  # is the container's own loopback, so every scan was refused. local.d
+  # turns off the modules that query other hosts, and the client sends
+  # Settings: groups_disabled on each /checkv2. mcp-server does not
+  # depend_on it: triage continues on headers and phrases when it is down.
   rspamd:
     container_name: cerid-rspamd
     logging: *default-logging
-    image: rspamd/rspamd:4.2.2-0
+    image: rspamd/rspamd:4.3.0-0
+    environment:
+      # Empty leaves the image placeholder. That placeholder is refused
+      # for anyone who is not the container's own loopback, including a
+      # scrape of the published port.
+      - RSPAMD_CONTROLLER_PASSWORD=${CERID_RSPAMD_CONTROLLER_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${CERID_PORT_RSPAMD_CONTROLLER:-11334}:11334"
     volumes:
       - ./stacks/rspamd/local.d:/etc/rspamd/local.d:ro
       - rspamd-data:/var/lib/rspamd
@@ -243,6 +290,7 @@ services:
     ports:
       - "${CERID_BIND_ADDR:-127.0.0.1}:${CERID_PORT_MCP:-8888}:8888"
     volumes:
+      - ${HOME}/.config/estate/host:/home/cerid/.config/estate/host:ro
       - ./src/mcp:/app
       # Bind-mount the host repo-root .env to a dedicated mountpoint (not
       # nested under /app — macOS/virtiofs rejects nested bind mounts). The
@@ -282,11 +330,11 @@ services:
       # Read-only view of the Neo4j store files so /system/storage can
       # measure them; neo4j:community has no procedure that reports store
       # size without APOC Extended.
-      - ./stacks/infrastructure/data/neo4j:/neo4j-data:ro
+      - ${CERID_DATA_ROOT:-./stacks/infrastructure/data}/neo4j:/neo4j-data:ro
       # Same for Chroma: the client has no size call, so /system/storage can
       # only walk the persist directory (the chromadb service's /data).
       # CHROMA_PERSIST_DIR below points the walk here.
-      - ./stacks/infrastructure/data/chroma:/chroma-data:ro
+      - ${CERID_DATA_ROOT:-./stacks/infrastructure/data}/chroma:/chroma-data:ro
     env_file:
       - .env
     environment:
@@ -311,6 +359,7 @@ services:
       # `import chromadb` since telemetry initializes at module load (Sentry MCP-1).
       - ANONYMIZED_TELEMETRY=false
       - CHROMA_ANONYMIZED_TELEMETRY=false
+      - ORT_DISABLE_TELEMETRY=1
       - ARCHIVE_PATH=/archive
       - CERID_SYNC_DIR=/sync
       # §7.1 — pin the knowledge-pack registry path explicitly so it can't
@@ -395,6 +444,10 @@ services:
     build:
       context: ./src/web
       dockerfile: Dockerfile
+      args:
+        # Empty unless the operator exported VITE_APP_VERSION. The entrypoint
+        # then reads pyproject.toml, the same [project].version the API reports.
+        VITE_APP_VERSION: ${VITE_APP_VERSION:-}
     ports:
       - "${CERID_BIND_ADDR:-127.0.0.1}:${CERID_PORT_GUI:-3000}:80"
     environment:
@@ -406,16 +459,19 @@ services:
       # mode); empty by default for local single-host use. start-cerid.sh derives
       # it from CERID_API_KEY.
       - VITE_CERID_API_KEY=${VITE_CERID_API_KEY:-}
-      # Frontend Sentry (GA_CHECKLIST P0). Empty by default — the SDK
-      # no-ops without a DSN. Set in .env or the host shell to start
-      # shipping FE errors to the cerid-ai-web Sentry project. Re-read
-      # by docker-entrypoint.sh at every container start so DSN rotation
-      # does not require a rebuild.
+      # Frontend Sentry (GA_CHECKLIST P0). Empty by default: a production
+      # build then posts browser errors to POST /api/mcp/client-errors and
+      # the API logs them. Set in .env or the host shell to ship FE errors
+      # to the cerid-ai-web Sentry project. Re-read by docker-entrypoint.sh
+      # at every container start so DSN rotation does not require a rebuild.
       - VITE_SENTRY_DSN_WEB=${VITE_SENTRY_DSN_WEB:-}
-      # Stamped into Sentry's `release` tag. Defaults to "dev"; production
-      # operators should pin to a versioned tag matching the MCP backend's
-      # SENTRY_RELEASE so traces line up across the stack.
+      # Product version written into window.__ENV__.VITE_APP_VERSION.
+      # A non-empty value wins. When unset or empty, the entrypoint reads
+      # pyproject.toml [project].version — what the API reports via get_version().
       - VITE_APP_VERSION=${VITE_APP_VERSION:-}
+    volumes:
+      # Read at container start. Not under the nginx docroot, so it is not served.
+      - ./pyproject.toml:/etc/cerid/pyproject.toml:ro
     depends_on:
       mcp-server:
         condition: service_healthy
@@ -461,6 +517,12 @@ services:
         limits:
           cpus: '0.5'
           memory: 128M
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
 
   # ──────────────────────────────────────────────
   # Optional: Local LLM (Ollama Add-On)
@@ -511,13 +573,14 @@ services:
   searxng:
     container_name: cerid-searxng
     logging: *default-logging
-    # Pinned 2026-08-31. Verified behaviour-preserving before pinning: this tag
-    # and :latest resolved to the SAME digest
-    # (sha256:b36af7984b87191b595bc5301418ed6432c047668a4547ab531a7439b816fac3),
-    # so this changes what is GUARANTEED, not what runs. Dependabot now watches
-    # this directory and will propose the next one.
-    image: searxng/searxng:2026.10.17-decdfa6f7
+    # Pin 2026.11.23-a7163d091. The pin moved forward from 2026.9.16
+    # (d91701e8, 2026-09-20) through 2026.10.2-e652ca7d2 (656dfba5) and
+    # 2026.10.17-decdfa6f7 (92332e88, 2026-10-21). A 2026-11-24 survey still
+    # saw 2026.9.16 in the running container; that container had not been
+    # recreated after the earlier bump. This tag is not pulled by the pin.
+    image: searxng/searxng:2026.11.26-b5605b8f2
     profiles: ["searxng"]
+    entrypoint: ["/bin/sh", "/etc/searxng/open-metrics-entrypoint.sh"]
     ports:
       - "127.0.0.1:${CERID_PORT_SEARXNG:-8080}:8080"
     volumes:
@@ -532,6 +595,9 @@ services:
       # (empty default keeps `docker compose config` valid for everyone
       # not running the profile; SearXNG refuses to start without it).
       - SEARXNG_SECRET=${SEARXNG_SECRET:-}
+      # Empty leaves general.open_metrics empty on the runtime copy, so
+      # /metrics stays off. The value is not written back to the bind mount.
+      - SEARXNG_OPEN_METRICS=${SEARXNG_OPEN_METRICS:-}
     cap_drop:
       - ALL
     cap_add:

@@ -21,6 +21,17 @@ logger = logging.getLogger("ai-companion.magic_bytes")
 _TEXT_ONLY_SUFFIXES: frozenset[str] = frozenset({
     ".md", ".txt", ".csv", ".tsv", ".json", ".jsonl",
     ".html", ".htm", ".xml", ".rst", ".log", ".ini", ".yaml", ".yml",
+    # Mail is text. It has no binary signature, and refusing it dropped
+    # every .eml the document probe offered.
+    ".eml",
+})
+
+# filetype does not recognise these signatures. The parser checks the bytes.
+_UNSNIFFED_SUFFIXES: frozenset[str] = frozenset({
+    ".wpd", ".xfdl", ".webarchive", ".mht", ".mhtml", ".cwk", ".eps",
+    ".ichat", ".abw", ".graffle",
+    ".gz", ".gzip", ".tgz", ".bz2", ".tbz", ".tbz2", ".tar",
+    ".hqx", ".bin", ".sit", ".sea", ".sitx", ".rsrc",
 })
 
 # Map from our canonical upload suffix to the set of filetype.guess()
@@ -33,8 +44,22 @@ _SUFFIX_TO_ACCEPTABLE_TYPES: dict[str, frozenset[str]] = {
     ".xlsx": frozenset({"zip", "xlsx"}),
     ".pptx": frozenset({"zip", "pptx"}),
     ".doc": frozenset({"doc", "cfb"}),  # CFB = Compound File Binary (old Office)
+    ".dot": frozenset({"doc", "cfb"}),
+    ".wps": frozenset({"doc", "cfb"}),
     ".xls": frozenset({"xls", "cfb"}),
+    ".xlt": frozenset({"xls", "cfb"}),
     ".ppt": frozenset({"ppt", "cfb"}),
+    ".pps": frozenset({"ppt", "cfb"}),
+    ".pot": frozenset({"ppt", "cfb"}),
+    ".vsd": frozenset({"cfb", "doc", "vsd"}),
+    ".pub": frozenset({"cfb", "doc", "pub"}),
+    ".mpp": frozenset({"cfb", "doc", "mpp"}),
+    ".docm": frozenset({"zip", "docx"}),
+    ".xlsm": frozenset({"zip", "xlsx"}),
+    ".pptm": frozenset({"zip", "pptx"}),
+    ".ppsx": frozenset({"zip", "pptx"}),
+    ".pages": frozenset({"zip"}),
+    ".ai": frozenset({"pdf"}),
     # .msg is a CFB envelope — Outlook ships them with a CFB magic.
     ".msg": frozenset({"msg", "cfb"}),
     ".epub": frozenset({"epub", "zip"}),
@@ -49,6 +74,21 @@ _SUFFIX_TO_ACCEPTABLE_TYPES: dict[str, frozenset[str]] = {
     ".wav": frozenset({"wav"}),
     ".zip": frozenset({"zip"}),
 }
+
+# filetype 1.2 has no compound-file matcher. The header is the signature.
+_OLE_HEADER = bytes.fromhex("D0CF11E0A1B11AE1")
+
+
+def _sniffed_extension(content: bytes) -> str | None:
+    """The type ``filetype`` names, or ``cfb`` when the OLE header is present."""
+    import filetype
+
+    kind = filetype.guess(content)
+    if kind is not None:
+        return kind.extension
+    if content.startswith(_OLE_HEADER):
+        return "cfb"
+    return None
 
 
 def validate_magic_bytes(suffix: str, content: bytes, *, filename: str) -> None:
@@ -67,13 +107,11 @@ def validate_magic_bytes(suffix: str, content: bytes, *, filename: str) -> None:
     filename:
         Original filename, used only for the error message.
     """
-    if suffix in _TEXT_ONLY_SUFFIXES:
-        return  # no magic signature — let the parser handle text
+    if suffix in _TEXT_ONLY_SUFFIXES or suffix in _UNSNIFFED_SUFFIXES:
+        return  # no signature filetype can check — the parser validates the bytes
 
-    import filetype  # lazy: avoids adding import latency when text-only
-
-    kind = filetype.guess(content)
-    if kind is None:
+    detected = _sniffed_extension(content)
+    if detected is None:
         raise HTTPException(
             status_code=422,
             detail=(
@@ -91,16 +129,16 @@ def validate_magic_bytes(suffix: str, content: bytes, *, filename: str) -> None:
         # updated" case; biased toward not breaking uploads.
         logger.warning(
             "magic_bytes.unmapped_suffix",
-            extra={"suffix": suffix, "upload_filename": filename, "detected": kind.extension},
+            extra={"suffix": suffix, "upload_filename": filename, "detected": detected},
         )
         return
 
-    if kind.extension not in acceptable:
+    if detected not in acceptable:
         raise HTTPException(
             status_code=422,
             detail=(
                 f"File '{filename}' has extension '{suffix}' but content "
-                f"appears to be '{kind.extension}'. Refusing to ingest — "
+                f"appears to be '{detected}'. Refusing to ingest — "
                 "this pattern is commonly used to smuggle zip bombs or "
                 "malicious binaries through extension-only validation."
             ),
@@ -118,7 +156,8 @@ def magic_bytes_match(suffix: str, content: bytes) -> tuple[bool, str]:
     Contract mirrors :func:`validate_magic_bytes` exactly:
 
     * Text-only suffixes always return ``(True, "")`` — no signature.
-    * Unrecognised content returns ``(False, "")``.
+    * Unrecognised content returns ``(False, "")``. A compound-file header
+      the library does not name is ``cfb``.
     * Suffixes not present in the mapping return ``(True, detected)`` —
       same "fail open with a log upstream" stance the HTTP path takes.
     * Otherwise: ``(detected in acceptable_set, detected)``.
@@ -129,16 +168,14 @@ def magic_bytes_match(suffix: str, content: bytes) -> tuple[bool, str]:
     if suffix in _TEXT_ONLY_SUFFIXES:
         return True, ""
 
-    import filetype  # lazy: avoid import cost when not needed
-
-    kind = filetype.guess(content)
-    if kind is None:
+    detected = _sniffed_extension(content)
+    if detected is None:
         return False, ""
 
     acceptable = _SUFFIX_TO_ACCEPTABLE_TYPES.get(suffix)
     if acceptable is None:
         # Suffix has no magic-mapping — same fail-open stance as the
         # HTTP variant. Caller logs and proceeds.
-        return True, kind.extension
+        return True, detected
 
-    return (kind.extension in acceptable), kind.extension
+    return (detected in acceptable), detected

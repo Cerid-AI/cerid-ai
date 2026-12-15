@@ -43,6 +43,7 @@ from config.stage_profiles import (
 )
 from core.utils.circuit_breaker import CircuitOpenError, get_breaker
 from core.utils.swallowed import log_swallowed_error
+from core.utils.tracing import attach_local_tracing_async
 
 logger = logging.getLogger("ai-companion.internal_llm")
 
@@ -97,6 +98,7 @@ async def _get_ollama_client() -> httpx.AsyncClient:
             _ollama_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(_LOCAL_READ_TIMEOUT_S, connect=5.0),
                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                event_hooks={"request": [attach_local_tracing_async]},
             )
             _ollama_client_loop = loop
         return _ollama_client
@@ -1192,12 +1194,9 @@ async def _call_ollama(
         # Every transport failure, not only connect/timeout: a ReadError or a
         # dropped connection used to escape the fallback entirely.
         last_exc = exc
-    # Local backend exhausted. Falling back to OpenRouter re-sends the identical
-    # payload (user content) to the cloud — which is exactly what an operator who
-    # chose local inference for privacy does not want. Honour the opt-out before
-    # egressing. The inbox stages carry mail bodies and opt out by default:
-    # CERID_INBOX_CLOUD_FALLBACK=true lets them through, the global switch
-    # still wins.
+    # Local backend exhausted. Falling back to OpenRouter re-sends the payload
+    # (masked by call_llm) to the cloud, which an operator who chose local
+    # inference may forbid. Honour the opt-out before egressing.
     refused_by = _cloud_fallback_refused_by(stage)
     if refused_by:
         logger.error(
@@ -1244,17 +1243,12 @@ async def _call_ollama(
 
 def _cloud_fallback_refused_by(stage: str | None) -> str:
     """Which setting forbids the local-to-cloud fallback for *stage*; "" allows it."""
-    from config.stage_profiles import INBOX_STAGES, PRIVATE_LOCAL_STAGES
+    from config.stage_profiles import PRIVATE_LOCAL_STAGES
     from core.routing.egress import cloud_egress_refused
 
     if stage in PRIVATE_LOCAL_STAGES:
         return "the stage never leaves the machine"
-    if refused := cloud_egress_refused():
-        return refused
-
-    if stage in INBOX_STAGES and not getattr(config, "INBOX_CLOUD_FALLBACK", False):
-        return "CERID_INBOX_CLOUD_FALLBACK is not true"
-    return ""
+    return cloud_egress_refused()
 
 
 def effective_environment_profile() -> str:

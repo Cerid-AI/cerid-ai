@@ -160,7 +160,9 @@ class TestSdkIdempotencyUnits:
         app.include_router(sdk.router)
         c = TestClient(app, raise_server_exceptions=False)
         fake = _FakeRedis()
-        h = {"Idempotency-Key": "mk", "X-Client-ID": "c1"}
+        # gui holds memory_write (derived). An unregistered id is refused
+        # before the idempotency wrapper, so it cannot exercise this path.
+        h = {"Idempotency-Key": "mk", "X-Client-ID": "gui"}
         body = {"response_text": "hi", "conversation_id": "conv-1"}
         with patch(_IDEM, return_value=fake), \
              patch("app.routers.sdk._memory_async_enabled", return_value=False), \
@@ -188,8 +190,10 @@ class TestEveryMutatingPostIsWrapped:
     # POSTs that create/modify durable state — each MUST route through
     # ``idempotent`` so a client retry cannot double-write.
     MUTATING = {
+        "/sdk/v1/artifacts/{artifact_id}/reference",
         "/sdk/v1/ingest",
         "/sdk/v1/ingest/file",
+        "/sdk/v1/ingest/document",
         "/sdk/v1/ingest/external",
         "/sdk/v1/ingest/webhook/{token}",
         "/sdk/v1/ingest/voice-note",

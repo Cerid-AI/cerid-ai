@@ -103,6 +103,81 @@ def record_preservation_skip(
     pytest.skip(reason)
 
 
+def feature_entitled_and_loaded(flag: str) -> bool:
+    """True when ``/health`` reports ``flag`` as live on this stack.
+
+    Live means ``entitled`` is exactly ``True`` and either ``loaded`` is
+    exactly ``True``, or the entry has no ``loaded`` key and
+    ``implementation`` is ``"desktop"``. ``/health`` writes that field from
+    ``NON_PLUGIN_IMPLEMENTATIONS`` and never sets ``loaded`` for those flags
+    (``app/routers/health.py``). ``reminders_eventkit`` is ``"desktop"``, so
+    a missing helper on an entitled stack is a failure, not a skip.
+
+    A flag with ``loaded`` False, or with ``entitled`` anything other than
+    ``True``, is not live. A down stack, a non-object payload, or any other
+    value is not entitlement, so the caller records a skip.
+    """
+    try:
+        import httpx
+
+        response = httpx.get(f"{MCP_BASE}/health", timeout=5.0)
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+
+        log_swallowed_error("tests.integration.conftest.feature_entitled_and_loaded", exc)
+        return False
+    if response.status_code != 200:
+        return False
+    try:
+        body = response.json()
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+
+        log_swallowed_error("tests.integration.conftest.feature_entitled_and_loaded", exc)
+        return False
+    if not isinstance(body, dict):
+        return False
+    pro_features = body.get("pro_features")
+    if not isinstance(pro_features, dict):
+        return False
+    catalog = pro_features.get("features")
+    if not isinstance(catalog, dict):
+        return False
+    entry = catalog.get(flag)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("entitled") is not True:
+        return False
+    if entry.get("loaded") is True:
+        return True
+    # Desktop flags omit ``loaded``. health.py sets
+    # ``entry["implementation"] = declared or "unknown"`` (the else branch of
+    # ``_pro_feature_health``); for reminders_eventkit ``declared`` is the
+    # string ``"desktop"``. A present ``loaded`` key, even False, stays a skip.
+    return "loaded" not in entry and entry.get("implementation") == "desktop"
+
+
+def require_preservation_ready(
+    request: pytest.FixtureRequest,
+    flag: str,
+    invariant_id: str,
+    reason: str,
+) -> NoReturn:
+    """Fail when ``/health`` says ``flag`` is live; otherwise record a skip.
+
+    Live is ``feature_entitled_and_loaded``: entitled and loaded, or an
+    entitled desktop flag whose health entry has no ``loaded`` key. A
+    missing helper or fixture is a real gap on that stack. A machine that
+    does not entitle the feature, or a plugin flag that is not loaded,
+    records the usual preservation skip.
+    """
+    if feature_entitled_and_loaded(flag):
+        pytest.fail(
+            f"{invariant_id}: {reason} (pro feature {flag} is entitled and live)"
+        )
+    record_preservation_skip(request, invariant_id, reason)
+
+
 @pytest.fixture(scope="session")
 def mcp_base() -> str:
     return MCP_BASE

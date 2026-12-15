@@ -54,6 +54,17 @@ class RequestContext:
     metadata_filter: dict | None = None
     budget_seconds: float | None = None
     rag_mode: str = "manual"
+    # Explicit registry ``memory_write``. None means the key was absent and
+    # ``allows_memory_write`` derives it from a conversations write grant.
+    memory_write: bool | None = None
+    # Explicit registry ``write_domains``. None means the key was absent and
+    # corpus writes follow ``allowed_domains`` minus record-typed reads. An
+    # empty tuple writes no corpus domain. The list does not narrow reads.
+    write_domains: tuple[str, ...] | None = None
+    # Explicit registry ``write_only_domains``. None means the key was absent.
+    # These domains are writable and are not a read grant. An empty tuple
+    # adds nothing. ``allowed_domains_list`` does not consult this field.
+    write_only_domains: tuple[str, ...] | None = None
 
     @property
     def blocks_kb(self) -> bool:
@@ -72,7 +83,44 @@ class RequestContext:
     def allowed_domains_list(self) -> list[str] | None:
         return list(self.allowed_domains) if self.allowed_domains is not None else None
 
+    def allows_memory_write(self) -> bool:
+        """Whether this consumer may write memories.
+
+        An explicit registry ``memory_write`` wins. When the key is absent,
+        the consumer may write memories exactly when it may write the
+        ``conversations`` domain under the existing write rule:
+        ``allowed_domains`` is None, or ``conversations`` is listed and is
+        not a record-typed read grant. Callers that need memory writes
+        without a conversations read set the key true instead of adding
+        the domain.
+        """
+        if self.memory_write is not None:
+            return self.memory_write
+        if self.allowed_domains is None:
+            return True
+        read_only = {domain for domain, _types in (self.domain_record_types or ())}
+        return "conversations" in self.allowed_domains and "conversations" not in read_only
+
     def domain_record_types_dict(self) -> dict[str, list[str]] | None:
         if self.domain_record_types is None:
             return None
         return {domain: list(types) for domain, types in self.domain_record_types}
+
+    def write_domains_list(self) -> list[str] | None:
+        """The registry ``write_domains`` list, or None when the key is absent.
+
+        An empty list is present and means no corpus domain is writable. It is
+        not the absent-key grant.
+        """
+        if self.write_domains is None:
+            return None
+        return list(self.write_domains)
+
+    def write_only_domains_list(self) -> list[str] | None:
+        """The registry ``write_only_domains`` list, or None when the key is absent.
+
+        An empty list is present and adds no domain. It is not a read grant.
+        """
+        if self.write_only_domains is None:
+            return None
+        return list(self.write_only_domains)

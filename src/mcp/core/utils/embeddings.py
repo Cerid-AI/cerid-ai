@@ -13,9 +13,11 @@ the embedding function into every ``get_or_create_collection`` and
 ``get_collection`` call — no changes needed at call sites.
 """
 
+import hashlib
 import logging
 import os
 import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,7 @@ import config
 from core.utils.cpu import onnx_intra_op_threads
 from core.utils.embedding_cache import get_embedding_cache
 from core.utils.hf_cache import resolve_hf_file
-from core.utils.onnx_providers import resolve_providers
+from core.utils.onnx_providers import session_providers
 
 logger = logging.getLogger("ai-companion.embeddings")
 
@@ -69,17 +71,27 @@ _SERVER_DEFAULT_MODEL = "all-MiniLM-L6-v2"
 # query embeds prepend Snowflake's, vector spaces diverge).
 _QUERY_PREFIX_MAP: dict[str, str] = {
     "Snowflake/snowflake-arctic-embed-m-v1.5": "Represent this sentence for searching relevant passages: ",
-    # Nomic-embed-text-v1.5 ships *symmetric* asymmetric prefixes:
-    # `search_document: ` for ingest, `search_query: ` for queries. Adding
-    # only the query side here would create a new asymmetry (queries
-    # prefixed, docs raw) that is just as broken as Snowflake-prefix +
-    # nomic-routing was. The right fix is a doc-side prefix path in
-    # `__call__` plus the query-side entry here, AND ensuring both fire
-    # only when the wrapper is routing to nomic. That's a follow-up;
-    # for now nomic stays absent from this map so both sides are
-    # prefix-less and symmetric — measured-weak (cos_sim 0.34 on
-    # "cat/mat" vs ideal ~0.65) but consistent.
+    # Nomic stays out of this map. Its pair is search_document: on a passage
+    # and search_query: on a question, and a query prefix alone splits the
+    # store. Both sides are gated by NOMIC_EMBED_PREFIX, default off.
 }
+
+# Nomic-embed-text-v1.5's trained pair. The trailing space is part of the prefix.
+_NOMIC_DOC_PREFIX = "search_document: "
+_NOMIC_QUERY_PREFIX = "search_query: "
+_NOMIC_MODEL = "nomic-embed-text-v1.5"
+
+
+def nomic_embed_prefix_enabled() -> bool:
+    """True only when the operator has turned the pair on.
+
+    Read live, not from the settings snapshot, so a test and a process that
+    loads ``.env`` before import agree. Default off: one side on and the
+    other off is a different vector space.
+    """
+    return os.environ.get("NOMIC_EMBED_PREFIX", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
 
 # Pinned artifact revisions — HuggingFace commit SHAs, not branch names.
@@ -174,7 +186,7 @@ class OnnxEmbeddingFunction:
             self._session = ort.InferenceSession(
                 model_path,
                 sess_options=opts,
-                providers=resolve_providers(config.ONNX_EXECUTION_PROVIDERS),
+                providers=session_providers(config.ONNX_EXECUTION_PROVIDERS),
             )
             self._tokenizer = Tokenizer.from_file(tok_path)
             self._tokenizer.enable_truncation(max_length=self._max_tokens)
@@ -209,6 +221,10 @@ class OnnxEmbeddingFunction:
         """
         if not input:
             return []
+        # Prefix before the cache lookup, so a bare vector and a prefixed one
+        # cannot share a key. A string that already wears either prefix is a
+        # query (or a second pass) and must not gain search_document: as well.
+        input = self._document_texts(input)
 
         namespace = self._active_namespace()
         cache = get_embedding_cache()
@@ -245,21 +261,60 @@ class OnnxEmbeddingFunction:
             next_miss = next(miss_iter, None)
         return result  # type: ignore[return-value]
 
+    def _serving_model_name(self) -> str:
+        """The model that will embed this call, else the wrapper's own id."""
+        try:
+            from utils.quenchforge_client import is_embeddings_provider_quenchforge
+            if is_embeddings_provider_quenchforge():
+                qf_model = _quenchforge_embed_model()
+                if qf_model:
+                    return qf_model
+        except Exception as exc:  # noqa: BLE001 — prefix probe is best-effort
+            from core.utils.swallowed import log_swallowed_error
+            log_swallowed_error(
+                "core.utils.embeddings.serving_model_name", exc,
+            )
+        return self._model_id
+
+    def _nomic_pair_active(self) -> bool:
+        """The flag is on and this call is served by nomic-embed-text-v1.5."""
+        if not nomic_embed_prefix_enabled():
+            return False
+        return _normalise_model_id(self._serving_model_name()) == _NOMIC_MODEL
+
+    def _document_texts(self, texts: list[str]) -> list[str]:
+        """Passages as nomic expects them. Bare when the pair is off."""
+        if not self._nomic_pair_active():
+            return list(texts)
+        out: list[str] = []
+        for text in texts:
+            if text.startswith(_NOMIC_QUERY_PREFIX) or text.startswith(_NOMIC_DOC_PREFIX):
+                out.append(text)
+            else:
+                out.append(_NOMIC_DOC_PREFIX + text)
+        return out
+
+    def _tag_prefix_mode(self, namespace: str) -> str:
+        """Keep a prefixed vector out of the bare cache, and the reverse."""
+        if self._nomic_pair_active():
+            return namespace + "|nomic-prefix"
+        return namespace
+
     def _local_namespace(self) -> str:
         """Cache key for the sidecar / in-process ONNX legs.
 
         Both run the same model identity, so they share one vector space.
         """
-        return f"onnx:{self._model_id}"
+        return self._tag_prefix_mode(f"onnx:{self._model_id}")
 
     def _quenchforge_namespace(self) -> str | None:
         """``qf:<model>`` when Quenchforge is the selected embedder, else ``None``."""
         try:
             from utils.quenchforge_client import is_embeddings_provider_quenchforge
             if is_embeddings_provider_quenchforge():
-                qf_model = os.environ.get("QUENCHFORGE_EMBED_MODEL", "")
+                qf_model = _quenchforge_embed_model()
                 if qf_model:
-                    return f"qf:{qf_model}"
+                    return self._tag_prefix_mode(f"qf:{qf_model}")
         except Exception as exc:  # noqa: BLE001 — namespace probe is best-effort
             from core.utils.swallowed import log_swallowed_error
             log_swallowed_error(
@@ -406,9 +461,11 @@ class OnnxEmbeddingFunction:
         than documents and retrieval collapses (verified 2026-05-17:
         LongMemEval gpu-embed-only went from recall=0/60 with the wrong
         prefix to a measurable number once the prefix tracked routing).
-        Document-side embedding via ``__call__`` gets no prefix on any
-        path; the prefix asymmetry is the documented sentence-transformer
-        contract.
+        When ``NOMIC_EMBED_PREFIX`` is on and the serving model is nomic,
+        ``__call__`` adds ``search_document: `` and this method adds
+        ``search_query: `` first, so the document prefix is not applied again.
+        Snowflake keeps its query prefix and a bare passage. The flag off
+        leaves nomic bare on both sides.
         """
         prefix = self._active_query_prefix()
         if isinstance(input, str):
@@ -423,27 +480,24 @@ class OnnxEmbeddingFunction:
         return self.__call__(prefixed)
 
     def _active_query_prefix(self) -> str:
-        """Return the right query prefix for the model that will serve.
+        """Return the query prefix for the model that will serve.
 
-        Mirrors ``_active_namespace`` — the routing decision the cache
-        and prefix logic both depend on lives in one place at the
-        active provider. Same trade-off: best-effort fall through to
-        the wrapper's configured ``self._model_id`` prefix when the
-        provider probe fails (the env var probe is the only failure
-        mode and it's swallowed for observability).
+        Nomic's query prefix fires only with the document prefix, and only
+        for nomic. A serving model that is not this wrapper's model does not
+        inherit the wrapper's prefix: that is the snowflake-prefix-on-nomic
+        failure this map exists to prevent.
         """
-        try:
-            from utils.quenchforge_client import is_embeddings_provider_quenchforge
-            if is_embeddings_provider_quenchforge():
-                qf_model = os.environ.get("QUENCHFORGE_EMBED_MODEL", "")
-                if qf_model:
-                    return _QUERY_PREFIX_MAP.get(qf_model, "")
-        except Exception as exc:  # noqa: BLE001 — best-effort probe
-            from core.utils.swallowed import log_swallowed_error
-            log_swallowed_error(
-                "core.utils.embeddings.active_query_prefix_probe", exc,
-            )
-        return self._query_prefix
+        model = self._serving_model_name()
+        if (
+            nomic_embed_prefix_enabled()
+            and _normalise_model_id(model) == _NOMIC_MODEL
+        ):
+            return _NOMIC_QUERY_PREFIX
+        if model in _QUERY_PREFIX_MAP:
+            return _QUERY_PREFIX_MAP[model]
+        if model == self._model_id:
+            return self._query_prefix
+        return ""
 
     # -- chromadb 1.x EmbeddingFunction contract (forward-compat) -----------
     #
@@ -482,7 +536,7 @@ class OnnxEmbeddingFunction:
         not break collection load — unknown keys are silently ignored, the
         defaults from `__init__` apply when fields are absent.
         """
-        return OnnxEmbeddingFunction(
+        return PinnedWidthEmbeddingFunction(
             model_id=config["model_id"],
             onnx_filename=config.get("onnx_filename", "onnx/model.onnx"),
             cache_dir=config.get("cache_dir"),
@@ -513,11 +567,18 @@ class OnnxEmbeddingFunction:
             from utils.quenchforge_client import (
                 is_embeddings_provider_quenchforge,
             )
-        except Exception:  # noqa: BLE001 — module load failure → next provider
+        except Exception as exc:  # noqa: BLE001 — module load failure
+            # Without the client we cannot tell whether the operator chose the
+            # daemon; the environment can. Falling through on a daemon
+            # deployment would embed with whatever the in-process leg holds.
+            if os.environ.get("EMBEDDINGS_PROVIDER", "").strip().lower() == "quenchforge":
+                self._refuse_fallback(
+                    _quenchforge_embed_model(), f"the Quenchforge client could not load ({exc})",
+                )
             return None
         if not is_embeddings_provider_quenchforge():
             return None
-        qf_model = os.environ.get("QUENCHFORGE_EMBED_MODEL", "")
+        qf_model = _quenchforge_embed_model()
 
         # Sync-bridge via the persistent event-loop thread so the
         # cached httpx.AsyncClient inside quenchforge_client survives
@@ -538,7 +599,9 @@ class OnnxEmbeddingFunction:
                 "core.utils.embeddings.quenchforge_fallthrough", exc,
             )
             inference_health.record_fallback(
-                "embed", configured="quenchforge", served_by="onnx", detail=str(exc),
+                "embed", configured="quenchforge", served_by="onnx",
+                # httpx timeouts stringify to "" — keep the type so the reason is never blank.
+                detail=f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
             )
             # Falling through means the sidecar / local ONNX leg serves this
             # batch. Only namespaces are per-provider, and the ONLY namespaced
@@ -547,16 +610,35 @@ class OnnxEmbeddingFunction:
             # guard cannot tell them apart. Serving a different vector space into
             # the same collection is silent corruption, not degradation, so fall
             # through ONLY when the fallback leg runs the same model identity.
-            if not _same_vector_space(qf_model, config.EMBEDDING_MODEL):
-                raise RuntimeError(
-                    f"Quenchforge embed failed ({type(exc).__name__}: {exc}) and the fallback leg runs "
-                    f"{config.EMBEDDING_MODEL!r}, a different vector space from "
-                    f"{qf_model!r}. Refusing to serve — same dimensionality is not "
-                    f"the same space, and nothing namespaces the collection. "
-                    f"Restore the daemon, or set EMBEDDING_MODEL to the model "
-                    f"QUENCHFORGE_EMBED_MODEL names so the legs agree.",
-                ) from exc
+            # The in-process leg loads ``self._model_id`` and the sidecar serves
+            # ``config.EMBEDDING_MODEL``; both have to agree with the daemon.
+            self._refuse_fallback(
+                qf_model, f"Quenchforge embed failed ({type(exc).__name__}: {exc})", cause=exc,
+            )
             return None
+
+    def _refuse_fallback(
+        self, served_model: str, why: str, cause: BaseException | None = None,
+    ) -> None:
+        """Raise unless every fallback leg runs the model the daemon serves.
+
+        The ERROR names both models so the refusal is findable in the log, not
+        only in whichever caller swallows the exception.
+        """
+        legs = {self._model_id, config.EMBEDDING_MODEL}
+        other = sorted(m for m in legs if not _same_vector_space(served_model, m))
+        if not other:
+            return
+        message = (
+            f"{why} and the fallback leg runs {', '.join(repr(m) for m in other)}, "
+            f"a different vector space from the served model {served_model!r}. "
+            f"Refusing to embed — same dimensionality is not the same space, and "
+            f"nothing namespaces the collection. Restore the daemon, or set "
+            f"EMBEDDING_MODEL to the model QUENCHFORGE_EMBED_MODEL names so the "
+            f"legs agree."
+        )
+        logger.error("embed_fallback_refused: %s", message)
+        raise RuntimeError(message) from cause
 
     # -- sidecar fast-path (Workstream E Phase E.6.4) ----------------------
 
@@ -618,6 +700,99 @@ def is_loading() -> bool:
 # when EMBEDDING_MODEL == _SERVER_DEFAULT_MODEL (server-side embedding path).
 _SERVER_DEFAULT_DIM = 384
 
+# The shared httpx client gives a read 30s (quenchforge_client._get_client).
+# The host embed server accepts /v1/embeddings and does not answer until the
+# model has loaded, which on a fresh boot is longer than that. One long read
+# covers that load. Connection refusal and a 503 return immediately, so they
+# get a few fast retries instead of another long read. Probes stay under the
+# quenchforge-embed breaker's threshold by not going through it at all.
+_BOOT_READY_ATTEMPTS = 4
+_BOOT_READY_BACKOFF_S = 1.0
+_BOOT_READY_READ_S = 90.0
+_BOOT_READY_CONNECT_S = 5.0
+
+
+def _primary_not_ready(exc: BaseException) -> bool:
+    """True when the embed server has not answered yet.
+
+    A cold load holds the socket open until the read times out. A host
+    that is not listening yet refuses the connection. A 503 with no
+    Retry-After fails the single POST inside the client. None of these
+    is a vector the ONNX leg has served.
+    """
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, httpx.ConnectError, httpx.RemoteProtocolError)):
+        return True
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == HTTPStatus.SERVICE_UNAVAILABLE
+
+
+def _cold_load_wait_spent(exc: BaseException, read_s: float) -> bool:
+    """A long read that already timed out will not finish on another try.
+
+    ConnectTimeout is the host not accepting yet (the connect budget is
+    5s), so it stays retryable. ReadTimeout on the 90s probe means the
+    process already waited out a cold load.
+    """
+    if read_s < _BOOT_READY_READ_S or isinstance(exc, httpx.ConnectTimeout):
+        return False
+    return isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, TimeoutError))
+
+
+def warm_primary_embedder(embed: Any) -> None:
+    """Embed ``["warmup"]`` after a bounded wait for a cold primary.
+
+    Boot calls this before the vector-space probes. The wait's own
+    attempts are not fallbacks: ONNX has not served them. The ``embed``
+    call afterwards is the one that counts, so a primary that answers
+    inside the wait leaves ``fallback_count`` at 0, and a primary that
+    never answers still records the ONNX fallback exactly once for this
+    warm-up. A user request does not come through here and still records
+    on its first failure.
+    """
+    try:
+        from core.utils.async_bridge import run_async
+        from utils.quenchforge_client import (
+            is_embeddings_provider_quenchforge,
+            quenchforge_embed,
+        )
+    except Exception:  # noqa: BLE001 — a missing client still warms whatever leg we have
+        embed(["warmup"])
+        return
+    if is_embeddings_provider_quenchforge():
+        timeout = httpx.Timeout(_BOOT_READY_READ_S, connect=_BOOT_READY_CONNECT_S)
+        for attempt in range(_BOOT_READY_ATTEMPTS):
+            try:
+                run_async(
+                    quenchforge_embed(["warmup"], through_breaker=False, timeout=timeout),
+                    timeout=_BOOT_READY_READ_S + 5.0,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 — not-ready is retried; anything else stops
+                if (
+                    not _primary_not_ready(exc)
+                    or _cold_load_wait_spent(exc, _BOOT_READY_READ_S)
+                    or attempt == _BOOT_READY_ATTEMPTS - 1
+                ):
+                    break
+                logger.info(
+                    "Embed warm-up: primary not ready (%s); retrying",
+                    type(exc).__name__,
+                )
+                time.sleep(_BOOT_READY_BACKOFF_S)
+    embed(["warmup"])
+
+
+class PinnedWidthEmbeddingFunction(OnnxEmbeddingFunction):
+    """The embedder the process hands out: the same ONNX function, but it
+    refuses any vector that is not ``PINNED_EMBED_DIM`` wide at the point it
+    returns them, so a collection that embeds text through it (Chroma on
+    ingest, the re-embed job) writes nothing from a foreign-width model."""
+
+    def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+        vectors = super().__call__(input)
+        _assert_vector_width(vectors)
+        return vectors
+
 
 def get_embedding_function() -> Any | None:
     """Return the configured embedding function, or ``None`` for server default.
@@ -634,7 +809,9 @@ def get_embedding_function() -> Any | None:
     crashes first-ingest on fresh installs.
     """
     model = config.EMBEDDING_MODEL
-    if model == _SERVER_DEFAULT_MODEL:
+    if model == _SERVER_DEFAULT_MODEL and not _quenchforge_selected():
+        # Server-side embedding is ChromaDB's own model. With the daemon
+        # selected that would bypass it and write vectors from another space.
         return None
 
     global _embedding_fn
@@ -649,13 +826,21 @@ def get_embedding_function() -> Any | None:
         dims = config.EMBEDDING_DIMENSIONS if config.EMBEDDING_DIMENSIONS > 0 else None
         cache = config.EMBEDDING_MODEL_CACHE_DIR or None
 
-        _embedding_fn = OnnxEmbeddingFunction(
+        _embedding_fn = PinnedWidthEmbeddingFunction(
             model_id=model,
             onnx_filename=onnx_file,
             cache_dir=cache,
             dimensions=dims,
         )
         return _embedding_fn
+
+
+def _quenchforge_selected() -> bool:
+    try:
+        from utils.quenchforge_client import is_embeddings_provider_quenchforge
+        return is_embeddings_provider_quenchforge()
+    except Exception:  # noqa: BLE001 — same environment test the client applies
+        return os.environ.get("EMBEDDINGS_PROVIDER", "").strip().lower() == "quenchforge"
 
 
 # Canonical alias — new code should call get_embedder() for clarity.
@@ -668,14 +853,97 @@ def get_embedder() -> Any | None:
     return get_embedding_function()
 
 
+PINNED_EMBED_MODEL = "nomic-embed-text-v1.5"
+PINNED_EMBED_DIM = 768
+
+
 def _normalise_model_id(name: str) -> str:
-    """Bare, comparable model identity — drops the HF org prefix and case."""
-    return name.strip().rsplit("/", 1)[-1].lower()
+    """Bare, comparable model identity — drops the HF org prefix, case and a
+    ``:latest`` tag, so ``nomic-ai/nomic-embed-text-v1.5`` and
+    ``nomic-embed-text-v1.5`` are one model."""
+    bare = name.strip().rsplit("/", 1)[-1].lower()
+    return bare.removesuffix(":latest")
 
 
 def _same_vector_space(a: str, b: str) -> bool:
     """True when two model names denote the same embedding vector space."""
     return bool(a) and bool(b) and _normalise_model_id(a) == _normalise_model_id(b)
+
+
+def _quenchforge_embed_model() -> str:
+    """The model the daemon is asked for: the environment, else settings.
+
+    The same two sources, in the same order, as ``quenchforge_embed`` reads, so
+    the model named on the wire and the model every provenance, prefix, cache
+    and fallback decision reasons about cannot differ.
+    """
+    model = os.environ.get("QUENCHFORGE_EMBED_MODEL", "")
+    if model:
+        return model
+    from config import settings as _cfg
+
+    return getattr(_cfg, "QUENCHFORGE_EMBED_MODEL", "") or ""
+
+
+_recorded_models_lock = threading.Lock()
+_recorded_models: tuple[str, ...] = ()
+
+
+def set_recorded_embedding_models(models: list[str]) -> None:
+    """Remember which embedding model(s) the stored collections record.
+
+    Written by the startup vector-space check; read by
+    :func:`embed_config_mismatch`. Empty means the collection metadata does not
+    say, which is the common case — the check then compares against the served
+    model alone.
+    """
+    global _recorded_models
+    with _recorded_models_lock:
+        _recorded_models = tuple(sorted({m for m in models if m}))
+
+
+def embed_config_mismatch() -> dict[str, Any] | None:
+    """``None`` when EMBEDDING_MODEL, the served model and the stored vector
+    space name one model; otherwise the values that conflict.
+
+    The effective embed model is :func:`serving_embedding_model`: with
+    ``EMBEDDINGS_PROVIDER=quenchforge`` the daemon's ``QUENCHFORGE_EMBED_MODEL``,
+    else ``EMBEDDING_MODEL``. This reports every other value that disagrees
+    with it. Models are compared by normalised identity, so an HF org prefix
+    does not trip it.
+
+    The stored side is what the collections record (``embedding_model`` in
+    their metadata). When none do, ``compared_against`` says the served model
+    stood in for it.
+    """
+    configured = config.EMBEDDING_MODEL
+    effective = serving_embedding_model()
+    with _recorded_models_lock:
+        recorded = list(_recorded_models)
+
+    conflicts: list[str] = []
+    if not _same_vector_space(configured, effective):
+        conflicts.append(
+            f"EMBEDDING_MODEL {configured!r} is not the served embed model {effective!r}",
+        )
+    for model in recorded:
+        if not _same_vector_space(model, effective):
+            conflicts.append(
+                f"stored collections record {model!r}, not the served embed model {effective!r}",
+            )
+        elif not _same_vector_space(model, configured):
+            conflicts.append(
+                f"stored collections record {model!r}, not EMBEDDING_MODEL {configured!r}",
+            )
+    if not conflicts:
+        return None
+    return {
+        "embedding_model": configured,
+        "served_model": effective,
+        "stored_models": recorded,
+        "compared_against": "stored_collections" if recorded else "served_model",
+        "conflicts": conflicts,
+    }
 
 
 def _serving_identity() -> tuple[str, str, str]:
@@ -696,7 +964,7 @@ def _serving_identity() -> tuple[str, str, str]:
             is_embeddings_provider_quenchforge,
         )
         if is_embeddings_provider_quenchforge():
-            qf_model = os.environ.get("QUENCHFORGE_EMBED_MODEL", "")
+            qf_model = _quenchforge_embed_model()
             if qf_model:
                 return "server", qf_model, _get_quenchforge_url()
     except Exception as exc:  # noqa: BLE001 — provenance probe is best-effort
@@ -723,6 +991,7 @@ _UNKNOWN_ARTIFACT = "unknown"
 _VERSION_PROBE_TIMEOUT_S = 1.0
 _serving_version_cache: dict[tuple[str, str, str], str] = {}
 _serving_version_lock = threading.Lock()
+_weights_sha256_cached: str | None = None
 
 
 def _served_model_digest(base_url: str, model: str) -> str | None:
@@ -738,6 +1007,29 @@ def _served_model_digest(base_url: str, model: str) -> str | None:
     return None
 
 
+def _weights_sha256() -> str | None:
+    """sha256 of the pinned weight file, computed once per process and cached.
+    ``None`` (not cached) when the file cannot be read."""
+    global _weights_sha256_cached
+    with _serving_version_lock:
+        if _weights_sha256_cached is not None:
+            return _weights_sha256_cached
+    path = Path(getattr(config, "EMBEDDING_WEIGHTS_PATH", "") or "")
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+    except OSError as exc:
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("core.utils.embeddings.weights_sha256", exc)
+        return None
+    digest = h.hexdigest()
+    with _serving_version_lock:
+        _weights_sha256_cached = digest
+    return digest
+
+
 def _server_artifact(base_url: str, model: str) -> str | None:
     """What the local model server says it is: ``cerid-mlx-<rev>`` for the
     MLX server, the model digest (else ``quenchforge-<version>``) for
@@ -747,10 +1039,18 @@ def _server_artifact(base_url: str, model: str) -> str | None:
 
     try:
         name, version = identify_local_server(base_url)
-        if name == "Quenchforge":
-            digest = _served_model_digest(base_url, model)
+        pinned = _same_vector_space(model, PINNED_EMBED_MODEL)
+        if name == "Quenchforge" or pinned:
+            try:
+                digest = _served_model_digest(base_url, model)
+            except Exception:  # noqa: BLE001 — a server without /api/tags exposes no digest
+                digest = None
             if digest:
                 return digest
+            if pinned:
+                # No digest from the server: the artifact is the weight file.
+                return _weights_sha256()
+        if name == "Quenchforge":
             return f"quenchforge-{version}" if version else None
         return version or None
     except Exception as exc:  # noqa: BLE001 — a down server is "unknown", not a crash
@@ -822,8 +1122,58 @@ def serving_embedding_version() -> str:
 
 
 def _reset_serving_version_cache_for_testing() -> None:
+    global _weights_sha256_cached
     with _serving_version_lock:
         _serving_version_cache.clear()
+        _weights_sha256_cached = None
+
+
+_REV_ARTIFACT_PREFIX = "cerid-mlx-"
+
+
+def embedding_version_is_current(stored: str | None, target: str) -> bool:
+    """True when a chunk stamped *stored* needs no re-embed under *target*.
+
+    Equal versions are current. A ``cerid-mlx-<rev>`` artifact names the server
+    build, not the weights, so a difference confined to that half (same model,
+    one or both sides a server revision) does not select the row; a different
+    weight digest does.
+    """
+    if not stored:
+        return False
+    if stored == target:
+        return True
+    s_model, _, s_art = stored.partition("@")
+    t_model, _, t_art = target.partition("@")
+    if not _same_vector_space(s_model, t_model):
+        return False
+    return s_art.startswith(_REV_ARTIFACT_PREFIX) or t_art.startswith(_REV_ARTIFACT_PREFIX)
+
+
+class EmbedderRefused(RuntimeError):
+    """A chunk write was refused: the serving embedder is not the pinned one."""
+
+
+def _assert_vector_width(vectors: Any = None) -> None:
+    """Raise ``EmbedderRefused`` unless every vector is ``PINNED_EMBED_DIM`` wide."""
+    for i, vec in enumerate(vectors if vectors is not None else ()):
+        if len(vec) != PINNED_EMBED_DIM:
+            raise EmbedderRefused(
+                f"chunk write refused: vector {i} is {len(vec)} wide, not {PINNED_EMBED_DIM}",
+            )
+
+
+def assert_chunk_write_allowed(vectors: Any = None) -> None:
+    """Refuse a chunk write unless the serving model is the pinned embedder and
+    every supplied vector is ``PINNED_EMBED_DIM`` wide. Raises before anything
+    is written. The model id is checked, not just the width: Snowflake arctic is
+    768 wide too and a different space."""
+    served = serving_embedding_model()
+    if not _same_vector_space(served, PINNED_EMBED_MODEL):
+        raise EmbedderRefused(
+            f"chunk write refused: serving embedder {served!r} is not {PINNED_EMBED_MODEL!r}",
+        )
+    _assert_vector_width(vectors)
 
 
 def embedding_stamp(domain: str) -> dict[str, str]:

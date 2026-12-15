@@ -19,7 +19,8 @@ $(LIVE_STACK_TARGETS): export NEO4J_PASSWORD = $(or $(_ENV_NEO4J_PASSWORD),$(cal
        test test-all test-eval eval-live-retrieval eval-chat-faithfulness \
        eval-verdict bench-nli-aggrefact \
        ci-local drift-check prepush smoke slo help \
-       security-local sdk-contract-local packages-local lock-check license-local frontend-full
+       security-local sdk-contract-local packages-local lock-check license-local frontend-full \
+       audit-deps-json
 
 # -- Python deps --
 lock-python:
@@ -146,9 +147,9 @@ ci-local: ## Full local validation before push (backend + frontend + guard)
 	  src/mcp/tests/integration/test_e1_transport_policy_matrix.py \
 	  src/mcp/tests/integration/test_e1_consumer_isolation_closeout.py \
 	  -q -p no:cacheprovider
-	@echo "[ci-local] MLX server tests (stacks/mlx-inference; cases needing MLX or openai-harmony skip here, CI runs them)"
+	@echo "[ci-local] MLX server tests (stacks/mlx-inference; strict in their own venv on Apple silicon, as CI runs them)"
 	@if [ -d stacks/mlx-inference ]; then \
-	  .venv/bin/pytest stacks/mlx-inference/tests/ -q -p no:cacheprovider; \
+	  bash scripts/mlx-stack-tests.sh; \
 	else \
 	  echo "  (stacks/mlx-inference absent — internal-only mirror, skipped)"; \
 	fi
@@ -293,6 +294,17 @@ security-local: ## The remote `security` job, minus nothing (detect-secrets + ba
 	@echo "[security] dependency audit (pip-audit, incl. transitive)"
 	bash scripts/audit-python-deps.sh
 
+# One JSON object for the lock, the fresh requirements.txt resolution, and
+# src/web production npm deps. Default mode is the shell script's docker
+# mode; `make audit-deps-json AUDIT_DEPS_ARGS=--native` audits this machine.
+# stdout is only the JSON. Tool failure is `ok: false` inside it.
+audit-deps-json: ## One JSON object covering Python and npm dependency advisories
+	@if [ -x .venv/bin/python ]; then \
+	  .venv/bin/python scripts/audit_deps_json.py $(AUDIT_DEPS_ARGS); \
+	else \
+	  python3 scripts/audit_deps_json.py $(AUDIT_DEPS_ARGS); \
+	fi
+
 # PYTHONPATH rather than `pip install -e` (which is what CI does): a gate must
 # not mutate the developer's venv as a side effect, and it must not depend on
 # whether someone happened to install the SDK earlier. Internal passed this
@@ -409,6 +421,7 @@ validate-pro: pro-feature-health ## Full Pro-feature validation matrix against a
 
 preservation-check: ## Run capability-preservation invariants (I1-I8) against a live stack
 	@echo "[preservation] requires stack running (scripts/start-cerid.sh)"
+	@if [ "$$(uname)" = "Darwin" ] && [ -d packages/desktop/swift ]; then $(MAKE) -C packages/desktop/swift; fi
 	@cd src/mcp && ../../.venv/bin/python -m pytest tests/integration/ -m preservation -v --tb=short \
 	  --ignore-glob='tests/integration/test_processor_chaos.py' \
 	  --ignore-glob='tests/integration/test_processor_end_to_end.py' \
@@ -453,3 +466,4 @@ help:
 	@echo "  check-all          Run deps-check + lint + typecheck + test"
 	@echo "  smoke              Run smoke/load harness (requires running stack)"
 	@echo "  slo                Run latency SLO benchmarks (requires running stack)"
+	@echo "  audit-deps-json    One JSON dependency-audit report (docker; AUDIT_DEPS_ARGS=--native)"

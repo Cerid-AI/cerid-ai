@@ -301,6 +301,10 @@ class TestGmailRelevance:
             "open gmail",
             "what's in the inbox",
             "mailbox status",
+            "message from the meeting",
+            "who is the sender",
+            "any reply in that thread",
+            "open the attachment",
             "from:alice@example.com",
             "subject:invoice",
             "label:trips",
@@ -308,12 +312,24 @@ class TestGmailRelevance:
         ):
             assert ds.is_relevant(query, []) is True, query
 
+    def test_person_oriented_questions_are_relevant(self):
+        ds = GmailDataSource()
+        for query in (
+            "from Sarah",
+            "from sarah",
+            "did Sarah write",
+            "Did Alex write me back",
+        ):
+            assert ds.is_relevant(query, []) is True, query
+
     def test_an_ordinary_question_is_not_a_mailbox_query(self):
         ds = GmailDataSource()
         for query in (
             "what is the capital of France",
-            "message from the meeting",
             "from the docs, how does auth work",
+            "from a friend",
+            "Who wrote Moby Dick?",
+            "What is the boiling point of ethanol?",
             "",
         ):
             assert ds.is_relevant(query, ["email"]) is False, query
