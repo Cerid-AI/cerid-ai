@@ -21,12 +21,12 @@ import {
   ChevronRight,
   ChevronDown,
   Network,
-  Layers,
   Clock,
 } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Skeleton } from "@/components/ui/skeleton"
-import { EmptyState } from "@/components/ui/empty-state"
+import { SubjectsNotComputed, SUBJECT_COMPUTE_JOBS, SUBJECT_PANES } from "@/components/subjects/subjects-not-computed"
+import { useArtifactCount } from "@/components/subjects/use-artifact-count"
 import { LastUpdated } from "@/components/ui/last-updated"
 import {
   NUMERIC_GARBAGE_RE,
@@ -712,6 +712,7 @@ interface DomainSectionProps {
   onOpenNeighborhood?: (entityId: string) => void
   noCommunities?: boolean
   pulseDomain?: boolean
+  artifactCount: number | null
 }
 
 function DomainSection({
@@ -735,6 +736,7 @@ function DomainSection({
   onOpenNeighborhood,
   noCommunities,
   pulseDomain,
+  artifactCount,
 }: DomainSectionProps) {
   const color = domainColor(tokens, domain.id)
   const isDimmed = domainFilter
@@ -766,8 +768,12 @@ function DomainSection({
       {expanded && (
         <div>
           {noCommunities ? (
-            <div className="px-4 py-2 text-sm text-muted-foreground italic">
-              Clusters appear after the nightly analysis runs
+            <div className="px-2 py-2">
+              <SubjectsNotComputed
+                artifactCount={artifactCount}
+                jobId={SUBJECT_COMPUTE_JOBS.communities}
+                pane={SUBJECT_PANES.clusters}
+              />
             </div>
           ) : (
             <>
@@ -916,6 +922,7 @@ export function DecompositionIcicle({
   onTierChange,
 }: DecompositionIcicleProps) {
   const { data, isLoading, isError, error } = useDecomposition()
+  const artifactCount = useArtifactCount()
 
   const [state, dispatch] = useReducer(icicleReducer, {
     expandedPath: [],
@@ -1036,11 +1043,13 @@ export function DecompositionIcicle({
 
   if (data.domains.length === 0 && data.uncategorized_count === 0) {
     return (
-      <EmptyState
-        icon={Layers}
-        title="Knowledge backbone not derived yet"
-        description="Background processor will build the entity hierarchy automatically."
-      />
+      <div className="flex h-full items-center justify-center p-6">
+        <SubjectsNotComputed
+          artifactCount={artifactCount}
+          jobId={SUBJECT_COMPUTE_JOBS.backbone}
+          pane={SUBJECT_PANES.backbone}
+        />
+      </div>
     )
   }
 
@@ -1088,10 +1097,15 @@ export function DecompositionIcicle({
         onCrumbClick={handleCrumbClick}
       />
 
-      {/* A3: no communities notice */}
+      {/* A3: Leiden has not run. Domain rows below stay visible. */}
       {data.no_communities_computed && (
-        <div className="mx-3 mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700">
-          Clusters appear after the nightly analysis runs. Showing domain overview only.
+        <div className="mx-3 mt-2">
+          <SubjectsNotComputed
+            artifactCount={artifactCount}
+            jobId={SUBJECT_COMPUTE_JOBS.communities}
+            pane={SUBJECT_PANES.clusters}
+          />
+          <p className="mt-1 text-center text-xs text-muted-foreground">Showing domain overview only.</p>
         </div>
       )}
 
@@ -1158,6 +1172,7 @@ export function DecompositionIcicle({
             onInspect={onInspect}
             onOpenNeighborhood={onOpenNeighborhood}
             noCommunities={data.no_communities_computed}
+            artifactCount={artifactCount}
             pulseDomain={false}
           />
         ))}

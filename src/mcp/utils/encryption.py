@@ -142,6 +142,26 @@ def get_encryptor() -> FieldEncryptor | None:
             return None
 
 
+def warn_if_key_missing() -> bool:
+    """Log a startup WARNING when no encryption key is configured.
+
+    Returns True when the warning was emitted. A malformed key is not handled
+    here: ``get_encryptor`` logs ``encryption.init_failed`` and, when sync
+    encryption is requested, ``config.settings`` refuses to start.
+    """
+    if os.getenv("CERID_ENCRYPTION_KEY", ""):
+        return False
+    logger.warning(
+        "CERID_ENCRYPTION_KEY is not set: field encryption is OFF. Per-user API "
+        "keys, user-state sync files and Chroma chunk summaries are stored in "
+        "plaintext. Fix: generate a key (python src/mcp/utils/encryption_key.py "
+        "generate), add CERID_ENCRYPTION_KEY=<key> to .env, restart, and confirm "
+        "invariants.encryption_key on GET /health. See docs/OPERATIONS.md "
+        "(Field-level encryption)."
+    )
+    return True
+
+
 def encrypt_field(value: str) -> str:
     """Encrypt a single field if encryption is enabled, else return unchanged."""
     enc = get_encryptor()

@@ -187,6 +187,13 @@ _PHANTOM_ALLOWLIST: dict[str, str] = {
     # match_rank is a Cypher CASE expression (conditional rank for search results)
     # — not a stored property; evaluated in the WITH-stage CASE block.
     "match_rank": "Cypher CASE expression for search relevance ranking — not a stored property",
+    # The active-without-summary breakdown (/health) projects WITH/RETURN
+    # values computed in the query itself; none is a node property.
+    "has_source": "exists() over MENTIONS — computed in the breakdown query",
+    "backed_off": "boolean over e.summary_attempted_at — computed in the breakdown query",
+    "bucket": "CASE label (no_source/backoff/eligible) — computed in the breakdown query",
+    "reason": "CASE over e.summary_attempt_reason — computed in the breakdown query",
+    "n": "count(*) aggregate in the breakdown query",
 }
 
 

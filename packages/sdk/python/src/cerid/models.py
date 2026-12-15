@@ -75,6 +75,9 @@ class HealthResponse(_SDKBase):
     version: str = Field(default="")
     services: Dict[str, str] = Field(default_factory=dict)
     features: Dict[str, bool] = Field(default_factory=dict)
+    # The embedding vector-space verdict: status, checked_at, counts, and
+    # per-collection reports under ``mismatched`` and ``collections``.
+    embedding_vector_space: Optional[Dict[str, Any]] = None
 
 
 class DetailedHealthResponse(HealthResponse):

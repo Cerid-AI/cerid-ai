@@ -4,10 +4,35 @@
 """The TTFT clock starts at generated text, not the routing frame.
 
 ``tests/test_latency_slo.py`` carries ``benchmark_slo`` and is excluded
-from the default run, so this contract lives here.
+from the default run, so this contract lives here. An error frame fails
+at once and names the error; a stream with no model text says so.
 """
 
-from tests.helpers.chat_ttft import served_local_chat_model, sse_data_is_generated_token
+import pytest
+
+from tests.helpers.chat_ttft import (
+    first_generated_token_line,
+    served_local_chat_model,
+    sse_data_is_generated_token,
+)
+
+
+class _RecordingLines:
+    """Pulls lines one at a time and remembers how far the caller got."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines
+        self.pulled: list[str] = []
+
+    def __iter__(self) -> "_RecordingLines":
+        return self
+
+    def __next__(self) -> str:
+        if len(self.pulled) >= len(self._lines):
+            raise StopIteration
+        line = self._lines[len(self.pulled)]
+        self.pulled.append(line)
+        return line
 
 
 def test_a_routing_frame_is_not_a_token():
@@ -41,6 +66,46 @@ def test_delta_content_is_a_token():
 def test_message_content_is_a_token():
     line = 'data: {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}'
     assert sse_data_is_generated_token(line) is True
+
+
+def test_meta_then_error_fails_at_once_and_names_the_error():
+    meta = 'data: {"cerid_meta": {"requested_model": "a", "resolved_model": "b"}}'
+    error = 'data: {"error": {"code": 401, "message": "invalid cloud key", "type": "upstream_error"}}'
+    done = "data: [DONE]"
+    stream = _RecordingLines([meta, error, done])
+
+    with pytest.raises(AssertionError) as caught:
+        first_generated_token_line(stream)
+
+    assert str(caught.value) == "stream error frame: message='invalid cloud key' type='upstream_error' code=401"
+    # The error frame fails the read; [DONE] after it is never pulled.
+    assert stream.pulled == [meta, error]
+
+
+def test_meta_then_done_says_no_model_content():
+    meta = 'data: {"cerid_meta": {"requested_model": "a", "resolved_model": "b"}}'
+    done = "data: [DONE]"
+
+    with pytest.raises(AssertionError) as caught:
+        first_generated_token_line([meta, done])
+
+    assert str(caught.value) == "stream ended with no model content (frames seen: cerid_meta, done)"
+
+
+def test_content_delta_is_returned_after_metadata_not_at_meta():
+    meta = 'data: {"cerid_meta": {"requested_model": "a", "resolved_model": "b"}}'
+    update = 'data: {"cerid_meta_update": {"actual_model": "b"}}'
+    role = 'data: {"choices": [{"delta": {"role": "assistant"}}]}'
+    content = 'data: {"choices": [{"delta": {"content": "hi"}}]}'
+    done = "data: [DONE]"
+    # Blank lines and keep-alives sit between the frames, as on the wire.
+    lines = [meta, "", update, ": keep-alive", role, content, done]
+    stream = _RecordingLines(lines)
+
+    assert first_generated_token_line(stream) == content
+    # Pulled through the content line, so the clock did not stop on cerid_meta,
+    # and not the trailing [DONE].
+    assert stream.pulled == [meta, "", update, ": keep-alive", role, content]
 
 
 # The local TTFT case takes its model from GET /providers/routing, the snapshot

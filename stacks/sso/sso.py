@@ -7,12 +7,23 @@ asks /__auth/check instead, which answers 401 where verify answers a redirect:
 `auth_request` treats anything but 2xx, 401 and 403 as a failure. Stdlib only (no deps) so it
 runs on a bare python:3.12-slim with the script mounted — no image build.
 
-Enablement mirrors CERID_API_KEY: if CERID_PORTAL_PASSWORD is unset, SSO is DISABLED
-(verify always allows) so a local install keeps working out of the box. Set the password
-to enforce a login.
+With CERID_PORTAL_PASSWORD set, both edges require that sign-in (or the API key).
+With it unset, the gateway's /__auth/verify still allows every caller, so a local
+install has no login wall on :443. The plain-HTTP port does not: /__auth/check
+allows only a cerid_portal_local session or the real API key, and answers 401
+otherwise. The GUI on a loopback host obtains that session from GET /__auth/login
+(or GET /__auth/session). A non-loopback host is refused until a password is set.
+
+The signing key is CERID_PORTAL_SECRET when that is set, otherwise derived from
+the password. With neither set it is a random per-process secret, never derived
+from an empty password.
+
+A failed sign-in and a 429 lockout each write one JSON line to stdout. The
+line never carries a password, a cookie, or a session value. GET /healthz
+answers without authentication.
 
 Env:
-  CERID_PORTAL_PASSWORD  the sign-in password (unset = SSO disabled)
+  CERID_PORTAL_PASSWORD  the sign-in password (unset = gateway open, web port local-session)
   CERID_PORTAL_SECRET    HMAC signing key (optional; derived from the password if unset
                       so cookies stay valid across restarts as long as the password does)
   CERID_PORTAL_TTL       session lifetime in seconds (default 604800 = 7 days)
@@ -24,11 +35,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import json
 import os
+import re
+import secrets
 import threading
 import time
 import urllib.parse
 from collections import deque
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PASSWORD = os.environ.get("CERID_PORTAL_PASSWORD", "")
@@ -48,13 +63,22 @@ COOKIE = "cerid_portal"
 LOCAL_COOKIE = "cerid_portal_local"
 _LOCAL_SCOPE = "local:"
 
-# Stable signing key: explicit secret, else derived from the password. Either way it
-# only exists when SSO is enabled, and survives restarts as long as the password does.
-_SIGNING_KEY = (
-    _SECRET_ENV.encode()
-    if _SECRET_ENV
-    else hashlib.sha256(b"cerid-portal-kdf:" + PASSWORD.encode()).digest()
-)
+def _load_signing_key(password: str, secret: str) -> bytes:
+    """Explicit secret, else the password, else a random per-process key.
+
+    An empty password must not become the key. That digest is public, so a
+    token signed with it would be forgeable by anyone who can reach the port.
+    """
+    if secret:
+        return secret.encode()
+    if password:
+        return hashlib.sha256(b"cerid-portal-kdf:" + password.encode()).digest()
+    return secrets.token_bytes(32)
+
+
+# Survives restarts when a secret or a password is set. Open mode (neither)
+# gets a new key each process, so a token from a previous process dies with it.
+_SIGNING_KEY = _load_signing_key(PASSWORD, _SECRET_ENV)
 
 ENABLED = bool(PASSWORD)
 
@@ -92,6 +116,56 @@ def _clear_failures() -> None:
         _failures.clear()
 
 
+def _rfc3339_millis() -> str:
+    """UTC time with milliseconds and Z, as the telemetry standard requires."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+# Request ids are copied only when they are short and limited to an alphabet a
+# UUID fits. A space, a dot, or a long value is left out: those shapes are how
+# a cookie or a bearer value shows up in the header.
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_PHONE_CHARS = frozenset("0123456789+-.() ")
+
+
+def _safe_request_id(value: str | None) -> str | None:
+    if not value or _REQUEST_ID.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _phone_like(value: str) -> bool:
+    if any(c not in _PHONE_CHARS for c in value):
+        return False
+    return sum(c.isdigit() for c in value) >= 7
+
+
+def _safe_username(value: str) -> str | None:
+    """A posted name that is not an email or a phone number. Empty is omitted."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
+    name = value.strip()
+    if not name or "@" in name or _phone_like(name):
+        return None
+    return name
+
+
+def _echo_blocklist(submitted: str, cookie_header: str | None) -> tuple[str, ...]:
+    """Values already on this request that must not be copied into the line."""
+    blocked: list[str] = []
+    if submitted:
+        blocked.append(submitted)
+    for name in (COOKIE, LOCAL_COOKIE):
+        value = _cookie_value(cookie_header, name)
+        if value:
+            blocked.append(value)
+    return tuple(blocked)
+
+
+def _reveals(value: str, blocked: tuple[str, ...]) -> bool:
+    return any(item and item in value for item in blocked)
+
+
 def _sign(exp: int, scope: str = "") -> str:
     return hmac.new(_SIGNING_KEY, f"{scope}{exp}".encode(), hashlib.sha256).hexdigest()
 
@@ -120,16 +194,21 @@ def _authorize(
     ts_user: str,
     cookie_token: str | None,
     local_cookie_token: str | None = None,
+    open_port: bool = False,
 ) -> bool:
-    """Pure verify decision. Order: SSO-off → API key → Tailscale identity → cookie.
+    """Pure verify decision.
 
-    ``local_cookie_token`` is the plain-HTTP port's cookie; only /__auth/check
-    passes it.
+    Gateway (/__auth/verify): SSO-off allows everyone, then API key, Tailscale
+    identity, cookie. The plain-HTTP port passes ``open_port``: with no
+    password it allows only the real API key or a cerid_portal_local session,
+    never a request that brought no credential.
     """
-    if not enabled:
+    if not enabled and not open_port:
         return True
     if api_key_env and x_api_key and hmac.compare_digest(x_api_key, api_key_env):
         return True
+    if not enabled:
+        return bool(local_cookie_token and _valid_token(local_cookie_token, _LOCAL_SCOPE))
     if ts_user:  # injected by `tailscale serve`; only reaches here on the tailnet listener
         return True
     if cookie_token and _valid_token(cookie_token):
@@ -137,6 +216,66 @@ def _authorize(
     if local_cookie_token and _valid_token(local_cookie_token, _LOCAL_SCOPE):
         return True
     return False
+
+
+# Names the browser sends as Host for this machine. A port is not part of the
+# name: localhost:3000 and [::1]:3000 are still loopback.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+_CROSS_SITE_BODY = (
+    b"Cerid only starts a local session for the app opened in this browser "
+    b"on this machine.\n"
+)
+_LAN_BODY = (
+    b"No sign-in password is set, so Cerid will not start a session for this host. "
+    b"Set CERID_PORTAL_PASSWORD to use Cerid from another machine on the network, "
+    b"then restart.\n"
+)
+
+
+def _host_name(value: str) -> str:
+    """Hostname from a Host header, without a port. IPv6 stays unbracketed."""
+    host = value.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end].lower() if end > 1 else ""
+    name, sep, port = host.partition(":")
+    if sep and port.isdigit():
+        host = name
+    return host.lower()
+
+
+def _is_loopback_host(value: str) -> bool:
+    return _host_name(value) in _LOOPBACK_HOSTS
+
+
+def _origin_matches_host(origin: str, host: str) -> bool:
+    """True when an Origin header names the same host and port as Host."""
+    parsed = urllib.parse.urlsplit(origin.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    return parsed.netloc.lower() == host.strip().lower()
+
+
+def _local_session_refusal(headers) -> bytes | None:
+    """Why this request may not be given a local session; None when it may.
+
+    Same-origin (or a top-level navigation, Sec-Fetch-Site: none) from a
+    browser, and only when Host is a loopback name. An Origin, when the
+    browser sent one, has to name that same Host.
+    """
+    site = headers.get("Sec-Fetch-Site", "")
+    if site not in ("same-origin", "none"):
+        return _CROSS_SITE_BODY
+    origin = headers.get("Origin")
+    host = headers.get("Host", "")
+    if origin and not _origin_matches_host(origin, host):
+        return _CROSS_SITE_BODY
+    if not _is_loopback_host(host):
+        return _LAN_BODY
+    return None
 
 
 def _cookie_value(cookie_header: str | None, name: str = COOKIE) -> str | None:
@@ -226,8 +365,45 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._send(200, page.encode(), {"Content-Type": "text/html; charset=utf-8"})
 
+    def _record_signin(
+        self,
+        event: str,
+        message: str,
+        posted_name: str,
+        submitted: str,
+        retry_after: int | None,
+    ) -> None:
+        """One JSON line for a failed sign-in or a lockout. Empty fields are omitted."""
+        record: dict[str, object] = {
+            "time": _rfc3339_millis(),
+            "level": "warn",
+            "msg": message,
+            "service": "cerid-sso",
+            "event": event,
+        }
+        client = self.client_address[0] if self.client_address else ""
+        if client and client != submitted:
+            record["client"] = str(client)
+        blocked = _echo_blocklist(submitted, self.headers.get("Cookie"))
+        request_id = _safe_request_id(self.headers.get("X-Request-ID"))
+        if request_id and not _reveals(request_id, blocked):
+            record["request_id"] = request_id
+        username = _safe_username(posted_name)
+        if username and not _reveals(username, blocked):
+            record["username"] = username
+        if retry_after is not None:
+            record["retry_after"] = retry_after
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/healthz":
+            body = json.dumps({"service": "cerid-sso", "status": "ok"}).encode()
+            return self._send(
+                200,
+                body,
+                {"Content-Type": "application/json", "Cache-Control": "no-store"},
+            )
         query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
 
         if path in ("/__auth/verify", "/__auth/verify-tailnet"):
@@ -264,16 +440,29 @@ class Handler(BaseHTTPRequestHandler):
                 ts_user="",
                 cookie_token=_cookie_value(cookies),
                 local_cookie_token=_cookie_value(cookies, LOCAL_COOKIE),
+                open_port=True,
             )
-            access = "signed-in" if ENABLED else "open"
+            # The port's mode, not this one request: signed-in when a password
+            # is set, local-session when the GUI holds a loopback cookie.
+            access = "signed-in" if ENABLED else "local-session"
             return self._send(
                 200 if authorized else 401, headers={"X-Cerid-Port-Access": access}
             )
 
         if path == "/__auth/login":
             if not ENABLED:
-                return self._send(302, headers={"Location": "/"})
+                dest = _safe_next(query.get("next", ["/"])[0])
+                if dest == "/__auth" or dest.startswith("/__auth/"):
+                    dest = "/"
+                return self._issue_local_session(redirect_to=dest)
             return self._login_page(_safe_next(query.get("next", ["/"])[0]))
+
+        if path == "/__auth/session":
+            # Same cookie as the login redirect, for a same-origin fetch that
+            # should not navigate. Password mode has no use for it.
+            if ENABLED:
+                return self._send(404, b"not found")
+            return self._issue_local_session(redirect_to=None)
 
         if path == "/__auth/logout":
             expired = [_set_cookie(COOKIE, "", 0), _set_cookie(LOCAL_COOKIE, "", 0)]
@@ -290,12 +479,14 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode() if length else ""
         form = urllib.parse.parse_qs(body)
         submitted = form.get("password", [""])[0]
+        posted_name = form.get("username", [""])[0]
         next_path = _safe_next(form.get("next", ["/"])[0])
 
         if not ENABLED:
             return self._send(302, headers={"Location": "/"})
         wait = _locked_for(time.time())
         if wait:
+            self._record_signin("signin.locked", "sign-in locked", posted_name, submitted, wait)
             return self._send(
                 429,
                 b"Too many sign-in attempts. Try again later.",
@@ -312,12 +503,32 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = _set_cookie(COOKIE, _make_token(), TTL)
             return self._send(303, headers={"Location": next_path, "Set-Cookie": cookie})
         _record_failure(time.time())
+        self._record_signin("signin.failed", "sign-in failed", posted_name, submitted, None)
         time.sleep(_FAIL_DELAY_S)
         return self._login_page(next_path, error=True)
 
+    def _issue_local_session(self, *, redirect_to: str | None):
+        """Set cerid_portal_local for a same-origin loopback browser, or refuse."""
+        refusal = _local_session_refusal(self.headers)
+        if refusal is not None:
+            return self._send(
+                403,
+                refusal,
+                {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"},
+            )
+        cookie = _set_cookie(LOCAL_COOKIE, _make_token(_LOCAL_SCOPE), TTL)
+        headers = {"Set-Cookie": cookie, "Cache-Control": "no-store"}
+        if redirect_to is None:
+            return self._send(204, headers=headers)
+        headers["Location"] = redirect_to
+        return self._send(302, headers=headers)
+
 
 def main():
-    mode = "ENFORCED" if ENABLED else "DISABLED (CERID_PORTAL_PASSWORD unset)"
+    if ENABLED:
+        mode = "ENFORCED"
+    else:
+        mode = "LOCAL-SESSION (CERID_PORTAL_PASSWORD unset; loopback GUI only)"
     print(f"cerid-sso: listening on :{PORT} — SSO {mode}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 

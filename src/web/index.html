@@ -7,7 +7,22 @@
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/svg+xml" href="/cerid-logo.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <title>Cerid AI</title>
+    <title>%CERID_TIER_TITLE%</title>
+    <script>
+      (function () {
+        try {
+          var tier = localStorage.getItem(%CERID_TIER_STORAGE_KEY%);
+          var titles = %CERID_TIER_TITLE_MAP%;
+          if (!Object.prototype.hasOwnProperty.call(titles, tier)) return;
+          document.title = titles[tier];
+          var icons = %CERID_TIER_ICON_MAP%;
+          var link = document.querySelector('link[rel="icon"]');
+          if (link) link.href = icons[tier];
+        } catch {
+          /* storage or the icon link can throw; React still sets the title */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

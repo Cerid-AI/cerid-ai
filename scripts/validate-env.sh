@@ -7,11 +7,13 @@
 #
 # Usage:
 #   ./scripts/validate-env.sh          # full validation
-#   ./scripts/validate-env.sh --quick  # containers only
+#   ./scripts/validate-env.sh --quick  # containers plus sidecar, rerank, embeddings
 #   ./scripts/validate-env.sh --fix    # auto-start missing infrastructure
 
 CERID_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ENV_FILE="$CERID_ROOT/.env"
+# Honour an already-set CERID_ENV_FILE so a fixture can be injected.
+# Unset keeps the historical repo-root .env. The export below is unchanged.
+ENV_FILE="${CERID_ENV_FILE:-$CERID_ROOT/.env}"
 AGE_KEY="${CERID_AGE_KEY:-$HOME/.config/cerid/age-key.txt}"
 
 # Counters are shared with the healthcheck library (which increments them
@@ -194,8 +196,8 @@ if [ -n "$OLLAMA_ENABLED_VAL" ]; then
         OLLAMA_URL_VAL=$(grep -s '^OLLAMA_URL=' "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- || echo "http://localhost:11434")
         # host.docker.internal is the container's name for this machine; on the host itself probe loopback.
         HOST_PROBE_URL=${OLLAMA_URL_VAL//host.docker.internal/127.0.0.1}
-        if curl -sf "$HOST_PROBE_URL/api/tags" >/dev/null 2>&1; then
-            pass "Local LLM gateway is reachable at $HOST_PROBE_URL (containers use $OLLAMA_URL_VAL)"
+        if curl -sf --max-time 3 "$HOST_PROBE_URL/api/tags" >/dev/null 2>&1; then
+            pass "OLLAMA_URL answers /api/tags at $HOST_PROBE_URL (Ollama-compatible API only; does not check sidecar, reranker or embeddings)"
         else
             warn "Local LLM enabled but not running — start with: launchctl kickstart -k gui/\$UID/com.cerid.quenchforge (quenchforge), or: ollama serve (native ollama), or: docker compose --profile ollama up -d"
         fi
@@ -204,25 +206,349 @@ if [ -n "$OLLAMA_ENABLED_VAL" ]; then
     fi
 fi
 
+# ── Sidecar, rerank provider, embedding pair ───────────────────────────────
+# Config/reachability probes, same class as the Ollama tags probe, so they
+# run under --quick (tests/beta/smoke.sh S-08) as well as the full pass.
+#
+# inference_config.sidecar_rerank_requested() treats an unset RERANK_PROVIDER
+# as auto-detect, not as a request for the sidecar. settings.py does not
+# define RERANK_PROVIDER or EMBEDDINGS_PROVIDER. Other readers default those
+# strings to "sidecar"; a host that never named the sidecar is not failed
+# when nothing listens. A consistent embedding pair follows
+# core.utils.embeddings._same_vector_space (org prefix dropped, case folded).
+# QUENCHFORGE_EMBED_MODEL has no default. The sidecar/in-process leg loads
+# EMBEDDING_MODEL only as a HuggingFace repo id or all-MiniLM-L6-v2.
+# Quenchforge health is GET {url}/health (quenchforge_client.quenchforge_health).
+# Sidecar health is GET {url}/health (inference_sidecar_client.sidecar_health).
+# The runtime URL fallback is OLLAMA_URL then http://localhost:11434
+# (quenchforge_client). settings.py's import-time fallback is
+# http://host.docker.internal:11434; inference_config.py does not define it.
+# Host probes rewrite host.docker.internal to 127.0.0.1.
+
+_trim() {
+    printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# Last path segment, lowercased — embeddings._normalise_model_id.
+_norm_model() {
+    local name
+    name="$(_trim "$1")"
+    name="${name##*/}"
+    printf '%s' "$name" | tr '[:upper:]' '[:lower:]'
+}
+
+# Print KEY's trimmed value from $ENV_FILE. Absent → print DEFAULT.
+# A present-but-empty assignment stays empty (os.getenv does the same).
+_env_get() {
+    local key="$1"
+    local default="$2"
+    local line val
+    if [ -f "$ENV_FILE" ]; then
+        line=$(grep -s -E "^${key}=" "$ENV_FILE" | head -n 1 || true)
+        if [ -n "$line" ]; then
+            val="${line#*=}"
+            _trim "$val"
+            return 0
+        fi
+    fi
+    printf '%s' "$default"
+}
+
+# True when KEY is in the file with a non-empty value.
+_env_is_set() {
+    local key="$1"
+    local line val
+    [ -f "$ENV_FILE" ] || return 1
+    line=$(grep -s -E "^${key}=" "$ENV_FILE" | head -n 1 || true)
+    [ -n "$line" ] || return 1
+    val="$(_trim "${line#*=}")"
+    [ -n "$val" ]
+}
+
+# True when the ONNX/chroma leg can load this EMBEDDING_MODEL.
+# all-MiniLM-L6-v2 is the Chroma server default (no client download).
+# Anything else must be a HuggingFace repo id (org/name); hf_hub_download
+# rejects a bare Quenchforge slot name.
+_embedding_model_loadable() {
+    local model="$1"
+    [ -n "$model" ] || return 1
+    if [ "$model" = "all-MiniLM-L6-v2" ]; then
+        return 0
+    fi
+    case "$model" in
+        */*/*|*[[:space:]]*) return 1 ;;
+        */*)
+            [ -n "${model%%/*}" ] && [ -n "${model#*/}" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_host_probe_url() {
+    printf '%s' "${1//host.docker.internal/127.0.0.1}"
+}
+
+# curl -sf so a non-2xx is a miss. --max-time 3 matches check_http.
+_http_ok() {
+    curl -sf --max-time 3 "$1" >/dev/null 2>&1
+}
+
+_load_inference_settings() {
+    EMBEDDINGS_PROVIDER_VAL="$(_lower "$(_trim "$(_env_get EMBEDDINGS_PROVIDER "")")")"
+    RERANK_PROVIDER_VAL="$(_lower "$(_trim "$(_env_get RERANK_PROVIDER "")")")"
+    RERANK_MODE_VAL="$(_lower "$(_trim "$(_env_get RERANK_MODE "cross_encoder")")")"
+    INFERENCE_MODE_VAL="$(_lower "$(_trim "$(_env_get INFERENCE_MODE "")")")"
+    _SIDECAR_URL_EXPLICIT=0
+    if _env_is_set CERID_SIDECAR_URL; then
+        SIDECAR_URL="$(_trim "$(_env_get CERID_SIDECAR_URL "")")"
+        SIDECAR_URL="${SIDECAR_URL%/}"
+        _SIDECAR_URL_EXPLICIT=1
+    else
+        local port
+        port="$(_trim "$(_env_get CERID_SIDECAR_PORT "8889")")"
+        if [ -z "$port" ]; then
+            port="8889"
+        fi
+        SIDECAR_URL="http://localhost:${port}"
+    fi
+    _SIDECAR_PROBED=0
+    _SIDECAR_UP=0
+    _SIDECAR_PROBE_URL=""
+}
+
+_sidecar_is_configured() {
+    [ "$RERANK_PROVIDER_VAL" = "sidecar" ] && return 0
+    [ "$EMBEDDINGS_PROVIDER_VAL" = "sidecar" ] && return 0
+    [ "$INFERENCE_MODE_VAL" = "fastembed-sidecar" ] && return 0
+    [ "$_SIDECAR_URL_EXPLICIT" -eq 1 ] && return 0
+    return 1
+}
+
+_sidecar_requirement() {
+    local why=""
+    if [ "$RERANK_PROVIDER_VAL" = "sidecar" ]; then
+        why="RERANK_PROVIDER=sidecar"
+    fi
+    if [ "$EMBEDDINGS_PROVIDER_VAL" = "sidecar" ]; then
+        if [ -n "$why" ]; then
+            why="${why}, EMBEDDINGS_PROVIDER=sidecar"
+        else
+            why="EMBEDDINGS_PROVIDER=sidecar"
+        fi
+    fi
+    if [ "$INFERENCE_MODE_VAL" = "fastembed-sidecar" ]; then
+        if [ -n "$why" ]; then
+            why="${why}, INFERENCE_MODE=fastembed-sidecar"
+        else
+            why="INFERENCE_MODE=fastembed-sidecar"
+        fi
+    fi
+    printf '%s' "$why"
+}
+
+_probe_sidecar() {
+    if [ "$_SIDECAR_PROBED" -eq 1 ]; then
+        return 0
+    fi
+    _SIDECAR_PROBED=1
+    _SIDECAR_PROBE_URL="$(_host_probe_url "${SIDECAR_URL%/}")"
+    if _http_ok "${_SIDECAR_PROBE_URL}/health"; then
+        _SIDECAR_UP=1
+    else
+        _SIDECAR_UP=0
+    fi
+}
+
+_check_embedding_pair() {
+    local provider model qf norm_model norm_qf label
+    provider="$EMBEDDINGS_PROVIDER_VAL"
+    model="$(_trim "$(_env_get EMBEDDING_MODEL "Snowflake/snowflake-arctic-embed-m-v1.5")")"
+    case "$provider" in
+        quenchforge)
+            qf="$(_trim "$(_env_get QUENCHFORGE_EMBED_MODEL "")")"
+            if [ -z "$qf" ]; then
+                fail "EMBEDDINGS_PROVIDER=quenchforge requires QUENCHFORGE_EMBED_MODEL to be set and to name the same model as EMBEDDING_MODEL (${model:-empty})"
+                return 0
+            fi
+            norm_model="$(_norm_model "$model")"
+            norm_qf="$(_norm_model "$qf")"
+            if [ "$norm_model" != "$norm_qf" ]; then
+                fail "EMBEDDING_MODEL=${model} and QUENCHFORGE_EMBED_MODEL=${qf} are not the same model under EMBEDDINGS_PROVIDER=quenchforge"
+                return 0
+            fi
+            if ! _embedding_model_loadable "$model"; then
+                fail "EMBEDDINGS_PROVIDER=quenchforge fallback cannot load EMBEDDING_MODEL=${model} (set EMBEDDING_MODEL to the HuggingFace repo id QUENCHFORGE_EMBED_MODEL=${qf} names)"
+                return 0
+            fi
+            pass "EMBEDDINGS_PROVIDER=quenchforge matches EMBEDDING_MODEL=${model} and QUENCHFORGE_EMBED_MODEL=${qf}"
+            ;;
+        ""|sidecar|in-process)
+            if [ -z "$provider" ]; then
+                label="EMBEDDINGS_PROVIDER unset (in-process/default)"
+            else
+                label="EMBEDDINGS_PROVIDER=${provider}"
+            fi
+            if ! _embedding_model_loadable "$model"; then
+                fail "${label} cannot load EMBEDDING_MODEL=${model:-empty} (sidecar/in-process loads a HuggingFace repo id or all-MiniLM-L6-v2)"
+                return 0
+            fi
+            pass "${label} can load EMBEDDING_MODEL=${model}"
+            ;;
+        *)
+            fail "EMBEDDINGS_PROVIDER=${provider} is not quenchforge, sidecar, or in-process"
+            ;;
+    esac
+}
+
+_check_sidecar() {
+    local req
+    _sidecar_is_configured || return 0
+    _probe_sidecar
+    if [ "$_SIDECAR_UP" -eq 1 ]; then
+        pass "CERID_SIDECAR_URL answered /health at ${_SIDECAR_PROBE_URL}/health"
+        return 0
+    fi
+    req="$(_sidecar_requirement)"
+    if [ -n "$req" ]; then
+        fail "CERID_SIDECAR_URL=${SIDECAR_URL} did not answer /health at ${_SIDECAR_PROBE_URL}/health (required by ${req})"
+    else
+        fail "CERID_SIDECAR_URL=${SIDECAR_URL} did not answer /health at ${_SIDECAR_PROBE_URL}/health"
+    fi
+}
+
+_quenchforge_base() {
+    local url setting
+    url="$(_trim "$(_env_get QUENCHFORGE_URL "")")"
+    setting="QUENCHFORGE_URL"
+    if [ -z "$url" ]; then
+        url="$(_trim "$(_env_get OLLAMA_URL "")")"
+        if [ -n "$url" ]; then
+            setting="OLLAMA_URL"
+        else
+            url="http://localhost:11434"
+            setting="QUENCHFORGE_URL"
+        fi
+    fi
+    url="${url%/}"
+    printf '%s\n%s\n' "$setting" "$(_host_probe_url "$url")"
+}
+
+_check_rerank_provider() {
+    local ce base setting probe_url model
+    case "$RERANK_MODE_VAL" in
+        cross_encoder) ;;
+        none)
+            pass "RERANK_MODE=none — rerank provider is not used"
+            return 0
+            ;;
+        llm)
+            pass "RERANK_MODE=llm — cross-encoder rerank provider is not probed"
+            return 0
+            ;;
+        "")
+            pass "RERANK_MODE is empty — rerank provider is not used"
+            return 0
+            ;;
+        *)
+            pass "RERANK_MODE=${RERANK_MODE_VAL} — rerank provider is not used"
+            return 0
+            ;;
+    esac
+
+    case "$RERANK_PROVIDER_VAL" in
+        sidecar)
+            _probe_sidecar
+            if [ "$_SIDECAR_UP" -eq 1 ]; then
+                pass "RERANK_PROVIDER=sidecar answered CERID_SIDECAR_URL (${_SIDECAR_PROBE_URL}/health)"
+            elif ! _sidecar_is_configured; then
+                fail "RERANK_PROVIDER=sidecar did not answer CERID_SIDECAR_URL (${_SIDECAR_PROBE_URL}/health)"
+            fi
+            ;;
+        quenchforge)
+            model="$(_trim "$(_env_get QUENCHFORGE_RERANK_MODEL "")")"
+            if [ -z "$model" ]; then
+                fail "RERANK_PROVIDER=quenchforge requires QUENCHFORGE_RERANK_MODEL to be set (it has no default)"
+            fi
+            base="$(_quenchforge_base)"
+            setting="${base%%$'\n'*}"
+            probe_url="${base#*$'\n'}"
+            if _http_ok "${probe_url}/health"; then
+                if [ -n "$model" ]; then
+                    pass "RERANK_PROVIDER=quenchforge answered ${setting} (${probe_url}/health) for QUENCHFORGE_RERANK_MODEL=${model}"
+                fi
+            else
+                fail "RERANK_PROVIDER=quenchforge did not answer ${setting} (${probe_url}/health)"
+            fi
+            ;;
+        in-process)
+            ce="$(_trim "$(_env_get RERANK_CROSS_ENCODER_MODEL "cross-encoder/ms-marco-MiniLM-L-6-v2")")"
+            if [ -z "$ce" ]; then
+                fail "RERANK_PROVIDER=in-process requires RERANK_CROSS_ENCODER_MODEL to be set"
+            else
+                pass "RERANK_PROVIDER=in-process has RERANK_CROSS_ENCODER_MODEL=${ce}"
+            fi
+            ;;
+        "")
+            # Auto-detect: use the sidecar when it answers, otherwise the
+            # in-process model. A down sidecar is not a failure here.
+            _probe_sidecar
+            if [ "$_SIDECAR_UP" -eq 1 ]; then
+                pass "RERANK_PROVIDER unset (auto-detect): sidecar answered CERID_SIDECAR_URL (${_SIDECAR_PROBE_URL}/health)"
+            else
+                ce="$(_trim "$(_env_get RERANK_CROSS_ENCODER_MODEL "cross-encoder/ms-marco-MiniLM-L-6-v2")")"
+                if [ -z "$ce" ]; then
+                    fail "RERANK_PROVIDER is unset (auto-detect) but RERANK_CROSS_ENCODER_MODEL is empty and CERID_SIDECAR_URL (${_SIDECAR_PROBE_URL}/health) did not answer"
+                else
+                    pass "RERANK_PROVIDER unset (auto-detect): in-process RERANK_CROSS_ENCODER_MODEL=${ce}"
+                fi
+            fi
+            ;;
+        *)
+            fail "RERANK_PROVIDER=${RERANK_PROVIDER_VAL} is not sidecar, in-process, or quenchforge"
+            ;;
+    esac
+}
+
+_load_inference_settings
+_check_embedding_pair
+_check_sidecar
+_check_rerank_provider
+
+# A configured data root whose directory or volume is missing fails in every
+# mode, quick included: the stack must not start on an empty root.
+# shellcheck source=lib/data-root.sh
+source "$CERID_ROOT/scripts/lib/data-root.sh"
+DATA_ROOT="$(cerid_data_root "$CERID_ROOT" "$ENV_FILE")"
+DATA_ROOT_MISSING=false
+if ! DATA_ROOT_ERR="$(cerid_data_root_check "$CERID_ROOT" "$ENV_FILE")"; then
+    DATA_ROOT_MISSING=true
+    fail "$DATA_ROOT_ERR — mount the volume or unset CERID_DATA_ROOT; the stack must not start on an empty root"
+fi
+
 if [ "$QUICK" = false ]; then
 
     # ── Check 7: Data directories ─────────────────────────────────────────────
-    DATA_ROOT="$CERID_ROOT/stacks/infrastructure/data"
-    if [ -d "$DATA_ROOT" ]; then
-        pass "Data directory exists at stacks/infrastructure/data/"
+    if [ "$DATA_ROOT_MISSING" = true ]; then
+        :  # already failed above
+    elif [ -d "$DATA_ROOT" ]; then
+        pass "Data directory exists at $DATA_ROOT"
         MISSING_SUBDIRS=()
-        for subdir in neo4j neo4j-logs chroma redis; do
+        for subdir in neo4j chroma redis; do
             if [ ! -d "$DATA_ROOT/$subdir" ]; then
                 MISSING_SUBDIRS+=("$subdir")
             fi
         done
         if [ ${#MISSING_SUBDIRS[@]} -eq 0 ]; then
-            pass "All data subdirectories present (neo4j, neo4j-logs, chroma, redis)"
+            pass "All data subdirectories present (neo4j, chroma, redis)"
         else
             fail "Missing data subdirectories: ${MISSING_SUBDIRS[*]} — they will be created on first compose up"
         fi
     else
-        fail "Data directory not found at $DATA_ROOT — run 'mkdir -p $DATA_ROOT/{neo4j,neo4j-logs,chroma,redis}'"
+        fail "Data directory not found at $DATA_ROOT — run 'mkdir -p $DATA_ROOT/{neo4j,chroma,redis}'"
     fi
 
     # ── Check 8: Knowledge archive symlink ────────────────────────────────────

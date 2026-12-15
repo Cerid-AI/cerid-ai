@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Cerid AI. All rights reserved.
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# Curated acceptances for `npm audit --omit=dev` against src/web.
+# Same shape as the IGNORES block in scripts/audit-python-deps.sh.
+# Each id needs a reach case (where the code reaches the flaw, what bounds
+# it, the residual) and `Re-eval YYYY-MM-DD`, at most 90 days after
+# `checked YYYY-MM-DD` (or after ran_at when the entry has no checked date).
+# An entry whose Re-eval date has passed stays in the JSON with that date.
+# Prefer upgrading over adding a line.
+#
+# <id>  where the code reaches the flaw, what bounds it, the residual.
+#       Re-eval YYYY-MM-DD (checked YYYY-MM-DD).
+NPM_IGNORES=(
+)

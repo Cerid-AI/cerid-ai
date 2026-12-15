@@ -207,6 +207,8 @@ Versioned facade for external consumers — 17 endpoints. Delegates to existing 
 
 Configured in `CONSUMER_REGISTRY` in `config/settings.py`. Rate limits are auto-derived from the registry. Buckets are keyed on client ID + IP + path prefix; GET requests are exempt except on the `/admin/*` and `/observability/*` polling surfaces.
 
+**Opt-in client credential.** `X-Client-ID` is self-asserted. An entry may set `sdk_credential_env` to the name of an env var. A `/sdk/v1` request claiming that id must then send the variable's value as `X-Client-Key` (`hmac.compare_digest`). Missing or unset is **403** `consumer_credential_required`; a mismatch is **403** `consumer_credential_invalid`. A valid `X-API-Key` is not a substitute, and neither is `X-Operator-Key`. Entries without the key are unchanged. A consumer such as `gui` or `cerid-anneal` opts in by setting the env var, sending the header, then adding the key to its entry. See [`SDK_GUIDE.md`](SDK_GUIDE.md).
+
 ---
 
 ## Ingestion Pipeline
@@ -492,9 +494,10 @@ curl http://localhost:8888/ingest_log?limit=10
 # With API key auth enabled (set CERID_API_KEY env var):
 curl http://localhost:8888/artifacts \
   -H "X-API-Key: $CERID_API_KEY"
-# Always exempt from the key: /health/ping, /health/live, /, /docs, /openapi.json,
-#   /redoc, /.well-known/agent.json, /auth/login, /auth/refresh
-# Exempt on a LOOPBACK bind only: /health, /health/*, /mcp/*, /a2a/*, /auth/register.
+# Always exempt from the key: /health/ping, /health/live, /,
+#   /.well-known/agent.json, /auth/login, /auth/refresh
+# Exempt on a LOOPBACK bind only: /health, /health/*, /mcp/*, /a2a/*, /auth/register,
+#   /docs, /openapi.json, /redoc.
 #   Bound off-loopback (LAN mode) these require X-API-Key — /health returns 401
 #   without it, so use /health/ping as the unauthenticated liveness probe there.
 #   An off-loopback bind with no CERID_API_KEY refuses to start at all.
@@ -591,6 +594,72 @@ make deps-check
 - **Parsers:** Registry pattern in `utils/parsers.py`. PDF uses pdfplumber (structure-aware). Add Docling later for OCR via `@register_parser`.
 - **Domains:** Add to `config.DOMAINS` list. Neo4j nodes auto-created.
 - **File types:** Add to `config.SUPPORTED_EXTENSIONS` + register parser.
+
+---
+
+## Internal LLM passthrough (internal)
+
+`POST /sdk/v1/internal/llm/chat` sends an OpenAI chat-completions request to OpenRouter for one pinned
+model and returns OpenRouter's reply. It is for a credentialed sibling's worker (Anneal's fallback
+backend), not a product route, and it is not in `docs/openapi-sdk-v1.json`. It is off until the operator
+names a client; the settings and the enable steps are in `docs/RUNBOOK_PRODUCTION.md`.
+
+Headers: `X-API-Key`, `X-Client-ID` (an allowlisted client) and `X-Operator-Key` (that client's consumer
+credential, the same one it sends to `/sdk/v1/operator/*`).
+
+Request (unknown fields are refused):
+
+```json
+{
+  "model": "x-ai/grok-code-fast-1",
+  "messages": [
+    {"role": "system", "content": "..."},
+    {"role": "user", "content": [{"type": "text", "text": "..."}]},
+    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.py\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "..."}
+  ],
+  "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+  "tool_choice": "auto",
+  "max_tokens": 4096,
+  "temperature": 0.2
+}
+```
+
+`model`, `messages` (1 to 2000, roles `system`, `developer`, `user`, `assistant`, `tool`) and `max_tokens`
+(1 to 32768) are required. `tools` (up to 256), `tool_choice` and `temperature` (0 to 2; omitted, the model's
+default) are optional. The model is sent exactly as named: no catalog auto-update, no reasoning floor.
+
+Response 200: OpenRouter's body as returned (`id`, `model`, `provider`, `choices[].message` with
+`content` and `tool_calls`, `choices[].finish_reason`, `usage` with `prompt_tokens`, `completion_tokens`,
+`cost` and the detail blocks), plus:
+
+```json
+"cerid": {
+  "client_id": "cerid-anneal",
+  "model": "x-ai/grok-code-fast-1",
+  "cost_usd": 0.0012,
+  "cost_source": "openrouter",
+  "spend": {"day_usd": 0.0412, "month_usd": 1.93, "daily_cap_usd": 10.0, "monthly_cap_usd": 100.0}
+}
+```
+
+`cerid.model` is the model OpenRouter reports serving. `cost_source` is `estimated` only when a reply
+carries no `usage.cost`; it is then charged at a deliberately high rate per token.
+
+Errors carry `detail.reason`:
+
+| Status | `reason` |
+|---|---|
+| 403 | `passthrough_disabled`, `client_not_allowed`, `consumer_credential_required`, `consumer_credential_invalid`, `model_not_allowed`, `egress_refused` (local-only profile) |
+| 422 | request validation, `secret_shaped_content` (a credential-shaped value anywhere in `messages` or `tools`; the value is never echoed), `upstream_rejected` (OpenRouter 400/422) |
+| 429 | `spend_cap_reached` with `window` (`day` or `month`, UTC), `spent_usd`, `cap_usd`, `resets_at`, and `Retry-After` in seconds to the next window |
+| 502 | `upstream_error` (OpenRouter 5xx or an error envelope on 200), `upstream_unreachable` |
+| 503 | `spend_ledger_unavailable` (fails closed), `upstream_not_configured`, `upstream_credits_exhausted`, `upstream_rate_limited` and `upstream_circuit_open` (both with `Retry-After`) |
+| 504 | `upstream_timeout` (180 s) |
+
+Spend is OpenRouter's returned cost, per client, kept in Redis by UTC day and month and checked before
+each call, so calls already in flight when a cap is crossed can still land. Message bodies are never
+logged: one line per call names the client, model, token counts and cost.
 
 ---
 

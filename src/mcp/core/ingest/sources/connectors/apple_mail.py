@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import shutil
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -25,6 +24,7 @@ from core.ingest.sources.base import (
     SourceArtifactEvent,
     SourceConnector,
 )
+from core.utils.swift_helper import resolve_swift_helper
 
 logger = logging.getLogger("ai-companion.connectors.apple_mail")
 
@@ -34,10 +34,12 @@ _FETCH_TIMEOUT_S = 90
 
 
 def _helper_path() -> str | None:
-    """Resolve the path to the bundled ``ceridmail`` binary. Returns
-    None when the helper isn't installed (community / non-mac hosts).
+    """Resolve ``ceridmail`` through the shared Swift helper lookup.
+
+    Returns None when no candidate exists (community tier, or a host
+    that has not built the desktop helpers).
     """
-    return shutil.which(_HELPER_BIN)
+    return resolve_swift_helper(_HELPER_BIN, env_var="CERID_HELPER_CERIDMAIL")
 
 
 def _parse_messages(stdout: str) -> list[dict[str, Any]]:
@@ -83,14 +85,14 @@ class AppleMailConnector(SourceConnector):
     requires_desktop = True
 
     def desktop_available(self) -> bool:
-        """Availability probe for /sources/kinds — is the helper on PATH?"""
+        """Availability probe for /sources/kinds — did helper lookup succeed?"""
         return _helper_path() is not None
 
     async def connect(self, config: dict[str, Any]) -> ConnectResult:
         bin_path = _helper_path()
         if bin_path is None:
             raise ValueError(
-                "ceridmail helper not found on PATH. "
+                "ceridmail helper not found. "
                 "Install via the Cerid desktop app's Apple connector setup."
             )
 
@@ -226,7 +228,7 @@ class AppleMailConnector(SourceConnector):
         if _helper_path() is None:
             return HealthStatus(
                 ok=False,
-                detail="ceridmail helper not on PATH",
+                detail="ceridmail helper not found",
             )
         return HealthStatus(ok=True, detail="ceridmail helper available")
 

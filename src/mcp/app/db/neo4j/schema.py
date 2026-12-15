@@ -36,6 +36,17 @@ def init_schema(driver) -> None:
             "CREATE CONSTRAINT artifact_content_hash_unique IF NOT EXISTS "
             "FOR (a:Artifact) REQUIRE a.content_hash IS UNIQUE"
         )
+        # One artifact per Steward permanode id. Creating it fails while two
+        # artifacts already share an id; those must be resolved first.
+        try:
+            session.run(
+                "CREATE CONSTRAINT artifact_permanode_id_unique IF NOT EXISTS "
+                "FOR (a:Artifact) REQUIRE a.permanode_id IS UNIQUE"
+            )
+        except Exception as e:
+            from core.utils.swallowed import log_swallowed_error
+            log_swallowed_error("app.db.neo4j.schema.permanode_unique", e)
+            logger.error("artifact_permanode_id_unique not created (duplicate permanode ids?): %s", e)
 
         # --- SubCategory + Tag constraints ---
         session.run(

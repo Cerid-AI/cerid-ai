@@ -8,13 +8,15 @@ services:
     # so a version split here is not cosmetic: starting the legacy path
     # would point a 5.26 binary at a store the unified path wrote with
     # 2026.04, and that migration is one-way.
-    image: neo4j:2026.09.0-community
+    image: neo4j:2026.10.1-community
     ports:
       - "127.0.0.1:${CERID_PORT_NEO4J:-7474}:7474"
       - "127.0.0.1:${CERID_PORT_NEO4J_BOLT:-7687}:7687"
     volumes:
-      - ./data/neo4j:/data
-      - ./data/neo4j-logs:/logs
+      - ${CERID_DATA_ROOT:-./data}/neo4j:/data
+      # Same host directory as the root docker-compose.yml. File logs, not
+      # the store; absolute so this file's working directory does not matter.
+      - ${HOME}/Library/Logs/cerid-neo4j:/logs
     environment:
       - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
       - NEO4J_PLUGINS=["apoc"]
@@ -51,7 +53,7 @@ services:
     ports:
       - "127.0.0.1:${CERID_PORT_CHROMA:-8001}:8000"
     volumes:
-      - ./data/chroma:/chroma/chroma
+      - ${CERID_DATA_ROOT:-./data}/chroma:/chroma/chroma
     environment:
       - ANONYMIZED_TELEMETRY=false
       - CHROMA_ANONYMIZED_TELEMETRY=false
@@ -78,11 +80,11 @@ services:
 
   redis:
     container_name: ai-companion-redis
-    image: redis:8.10.2-alpine
+    image: redis:8.12.0-alpine
     ports:
       - "127.0.0.1:${CERID_PORT_REDIS:-6379}:6379"
     volumes:
-      - ./data/redis:/data
+      - ${CERID_DATA_ROOT:-./data}/redis:/data
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env} --maxmemory 1gb --maxmemory-policy allkeys-lru
@@ -96,6 +98,41 @@ services:
           memory: 2G
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Prometheus text metrics for Redis. Host publish is loopback only.
+  # REDIS_PASSWORD is the same required compose variable the redis
+  # service already uses, and it stays out of REDIS_ADDR. The image
+  # listens on :9121, so REDIS_EXPORTER_WEB_LISTEN_ADDRESS stays unset.
+  redis-exporter:
+    container_name: ai-companion-redis-exporter
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    image: oliver006/redis_exporter:v1.99.0-alpine
+    ports:
+      - "127.0.0.1:${CERID_PORT_REDIS_EXPORTER:-9121}:9121"
+    environment:
+      - REDIS_ADDR=redis://ai-companion-redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - llm-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9121/metrics"]
       interval: 30s
       timeout: 10s
       retries: 3

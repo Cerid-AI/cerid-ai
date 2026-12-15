@@ -240,7 +240,9 @@ async def augment_external_crag(
     if ext_results:
         from core.models.external_evidence import ExternalEvidence
         from core.models.query_envelope import QueryEnvelope, SourceItem
+        from core.utils.time import utcnow_iso
 
+        fetched_at = utcnow_iso()
         items = []
         for r in ext_results:
             ev = ExternalEvidence.from_mapping(r)
@@ -257,6 +259,8 @@ async def augment_external_crag(
                 source_url=ev.url,
                 source_name=ev.source_name or ev.title,
                 guid=ev.guid or "",
+                fetched_at=fetched_at,
+                published_at=ev.published_date or "",
             ))
         rows = [i.to_dict() for i in items]
         kept = {id(r) for r in await judge_external(query, rows)}
@@ -285,12 +289,15 @@ async def judge_external(query: str, rows: list[dict]) -> list[dict]:
     A source's confidence is a constant (every Wikipedia page 0.85, a web hit
     by its rank), so the 'Celsius' page outranked the hit that answered 'boiling
     point of ethanol in Celsius'. Reranked, an external row's relevance is the
-    KB blend: 0.4 x cross-encoder + 0.6 x its discounted confidence.
+    KB blend: 0.4 x cross-encoder + 0.6 x its discounted confidence. A one-row
+    source is scored too: Open Exchange Rates returns a single quote at
+    confidence 0.9, and the default reranker skips a batch of one, which left
+    that row at ``0.9 x 0.6 = 0.54`` for every query.
     """
     from core.agents.query_agent import rerank_results, vetted_by_cross_encoder
 
-    await rerank_results(rows, query)
-    return vetted_by_cross_encoder(rows)
+    ranked = await rerank_results(rows, query, score_single=True)
+    return vetted_by_cross_encoder(ranked)
 
 
 def _by_relevance(rows: list[dict]) -> list[dict]:

@@ -32,6 +32,13 @@ import {
 import { useTheme } from "@/hooks/use-theme"
 import { LiquidGlassDefs } from "@/components/ui/liquid-glass-defs"
 import { OpeningSequence } from "@/components/ui/opening-sequence"
+import {
+  documentTitleForTier,
+  FEATURE_TIER_ENV,
+  initialFeatureTier,
+  tierIconHref,
+  writeLastKnownFeatureTier,
+} from "@/lib/tier-document-title"
 
 // Phase A/B/C consolidation aftermath — legacy panes (knowledge /
 // monitoring / audit / agents / wiki / communities) live on as sub-views
@@ -88,7 +95,12 @@ export default function App() {
 
   const queryClient = useQueryClient()
   const [multiUser, setMultiUser] = useState(false)
-  const [featureTier, setFeatureTier] = useState("community")
+  // Stored tier, then the build-time tier index.html was titled with, then
+  // community. The head script reads the same localStorage key before this
+  // mounts. Settings or an override may still move the tier after they load.
+  const [featureTier, setFeatureTier] = useState<string>(() =>
+    initialFeatureTier((import.meta.env as Record<string, string | undefined>)[FEATURE_TIER_ENV]),
+  )
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null)
   // Tracks the active pane so global chrome can be gated per-pane. The
   // Sources pane has its own "Add a new source" FAB, so the global Quick
@@ -120,6 +132,7 @@ export default function App() {
     const next = order[(order.indexOf(featureTier as typeof order[number]) + 1) % order.length]
     try {
       const res = await setTierOverride(next)
+      writeLastKnownFeatureTier(res.tier)
       setFeatureTier(res.tier)
     } catch (err) {
       if (import.meta.env.DEV) console.warn("Tier override failed:", err)
@@ -130,11 +143,9 @@ export default function App() {
 
   // Update favicon + document title based on tier
   useEffect(() => {
-    const icons: Record<string, string> = { community: "/cerid-core.svg", pro: "/cerid-pro.svg", enterprise: "/cerid-vault.svg" }
-    const titles: Record<string, string> = { community: "Cerid AI", pro: "Cerid Pro", enterprise: "Cerid Vault" }
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-    if (link) link.href = icons[featureTier] ?? icons.community
-    document.title = titles[featureTier] ?? titles.community
+    if (link) link.href = tierIconHref(featureTier)
+    document.title = documentTitleForTier(featureTier)
   }, [featureTier])
 
   useEffect(() => {
@@ -156,7 +167,9 @@ export default function App() {
     fetchSettings()
       .then((s) => {
         setMultiUser(!!s.multi_user)
-        setFeatureTier(s.feature_tier ?? "community")
+        const tier = s.feature_tier ?? "community"
+        writeLastKnownFeatureTier(tier)
+        setFeatureTier(tier)
       })
       .catch((err) => { if (import.meta.env.DEV) console.warn("Settings fetch failed:", err) })
   }, [])

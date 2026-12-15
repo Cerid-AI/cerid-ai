@@ -14,46 +14,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import platform
-import shutil
 from datetime import datetime, timezone
 from typing import Any
 
 from app.data_sources.base import DataSource, DataSourceResult
 from app.data_sources.calendar_protocol import CalendarEvent
 from core.utils.swallowed import log_swallowed_error
+from core.utils.swift_helper import resolve_swift_helper
 
 logger = logging.getLogger("ai-companion.data_sources.apple_calendar")
 
-# Helper binary location. Resolved at module load with three fallbacks:
-#   1. CERID_HELPER_CERIDEK env var (operator override / CI mock)
-#   2. Packaged location: alongside the Electron app's Contents/MacOS
-#      (resolved relative to argv[0] of the parent process)
-#   3. Development build: packages/desktop/swift/build/ceridek
+# Shared lookup: CERID_HELPER_CERIDEK, PATH, swift/build/ceridek, then
+# CERID_APPLE_HELPER_DIR/ceridek. See core.utils.swift_helper.
 DEFAULT_HELPER_NAME = "ceridek"
 
 
 def _resolve_helper_path() -> str | None:
-    override = os.getenv("CERID_HELPER_CERIDEK")
-    if override and os.path.exists(override):
-        return override
-
-    # Look on PATH (set by the Electron app's launch env)
-    on_path = shutil.which(DEFAULT_HELPER_NAME)
-    if on_path:
-        return on_path
-
-    # Dev fallback — repo-root-relative build/
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."),
-    )
-    dev_path = os.path.join(
-        repo_root, "packages", "desktop", "swift", "build", DEFAULT_HELPER_NAME,
-    )
-    if os.path.exists(dev_path):
-        return dev_path
-    return None
+    return resolve_swift_helper(DEFAULT_HELPER_NAME, env_var="CERID_HELPER_CERIDEK")
 
 
 class AppleCalendarDataSource(DataSource):

@@ -45,7 +45,7 @@ def is_strict_mode() -> bool:
 
     Read at request time so an operator can flip the flag without
     restarting; module-level capture would freeze the value at boot
-    (see ``tasks/lessons.md`` → "Module-level os.getenv captures").
+    (see the "Module-level os.getenv captures" row in the lessons archive).
     """
     return os.getenv(ENV_STRICT, "").strip().lower() in _TRUTHY
 

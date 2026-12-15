@@ -1,64 +1,34 @@
 # Copyright (c) 2026 Cerid AI. All rights reserved.
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
-"""What a query may send to external sources (ruled 2026-10-10).
+"""What a query may send to external sources (ruled 2026-10-10, narrowed 2026-12-07).
 
-A general question goes out as asked, and "latest" or "current" in it means a
-stale KB answer should be checked on the web. A personal question stays local:
-those words never send it out, and when the knowledge base is too weak to
-answer it, it goes out only as a query for a related public fact, rewritten by
-a local model with every private datapoint removed. If no public fact would
-help, nothing goes out.
+A question goes out as asked, and "latest" or "current" in it means a stale
+KB answer should be checked on the web. A question holding a definite key-PII
+or secret span (``core.privacy.spans``: a registered SSN, ID number or PIN, a card number,
+a tax ID, a date of birth, a password) stays local: when the knowledge base
+is too weak to answer it, it goes out only as a query for a related public
+fact, rewritten by a local model, with every such span removed. If no public
+fact would help, nothing goes out.
 
-A question is personal when it speaks of the user ("my", "our", "I" — but not
-"tell me" or "can you", which address the assistant) or carries a private
-datapoint on its face: an email address, an amount, an account- or
-phone-shaped number. A name is not private (ruled 2026-10-11): "what did Sarah
-say about the merger" is a general question and goes out as asked. Private
-means PII: contact details, amounts, account, card and ID numbers, and the
-dates of the user's own events.
+First-person words, amounts, dates, names, phone numbers, email addresses and
+bare digit runs are ordinary (``~/dotfiles/docs/estate-classification.md``):
+they do not make a question personal.
 """
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import config
+from core.privacy.spans import TOKEN_RE, find_spans, mask_text
 from core.utils.swallowed import log_swallowed_error
 from core.utils.temporal import parse_temporal_intent
 
 GENERALIZE_STAGE = "external_query_generalize"
 
-_FIRST_PERSON = re.compile(
-    r"\b(?:i|i'm|i've|i'd|i'll|me|my|mine|myself|we|we're|we've|we'd|us|our|ours|ourselves)\b",
-    re.IGNORECASE,
-)
-# A claim about the user's own data reads in the second person ("your balance
-# is $12,400") as often as the first.
-_SECOND_PERSON = re.compile(r"\b(?:you|you're|you've|your|yours|yourself)\b", re.IGNORECASE)
 _FRESHNESS = re.compile(
     r"\b(?:latest|current(?:ly)?|newest|most\s+recent|up[- ]to[- ]date|right\s+now|these\s+days)\b",
-    re.IGNORECASE,
-)
-# Phrases that address the assistant, not the user's own data.
-_ASSISTANT_ADDRESS = re.compile(r"\b(?:(?:tell|show|give|help|remind|let)\s+me|can\s+you|could\s+you)\b", re.IGNORECASE)
-# A private datapoint: an email address (also spelled out), a link, an amount
-# ("$12,400", "12,400 USD"; a bare "120k" is ambiguous and not caught), a date
-# ("01/02/1990"), a long digit run, or an account- or phone-shaped number.
-# Short versions and years ("3.12", "2024") are not. It errs toward private: a
-# decimal such as "180.16" also matches, which costs only a local rewrite (the
-# public fact still goes out, the number stripped), whereas a looser pattern
-# lets dotted account numbers and dates through. One pattern both marks a
-# question personal and is stripped from a rewrite, so nothing the detector
-# would flag can leave in the rewrite.
-_PRIVATE_DATAPOINT = re.compile(
-    r"\S{1,64}@\S{1,255}|https?://\S{1,2000}"
-    r"|[$€£]\s?\d[\d,.]{0,15}"
-    r"|\b(?:usd|eur|gbp)\s?\d[\d,.]{0,15}"
-    r"|\b\d[\d,]{0,15}(?:\.\d{1,4})?\s?(?:usd|dollars?|eur|euros?|gbp|pounds?)\b"
-    r"|\b\w{1,64}\s{1,3}(?:at|@)\s{1,3}\w{1,64}\s{1,3}dot\s{1,3}\w{1,24}\b"
-    r"|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b"
-    r"|\d{5,}"
-    r"|\b\d{3,6}(?:[-\s.]\d{2,6}){1,4}\b",
     re.IGNORECASE,
 )
 _MAX_WORDS = 12
@@ -88,11 +58,17 @@ _GENERALIZE_CLAIM_PROMPT = (
 )
 
 
-def is_personal_query(query: str) -> bool:
-    text = query or ""
-    if _PRIVATE_DATAPOINT.search(text):
+def is_personal_query(query: str, known: Any = None) -> bool:
+    """Whether *query* holds a definite key-PII or secret span; nothing else counts.
+    An unusable span registry cannot say, so every query counts as personal: it
+    leaves only as a local rewrite that passes the same test, which then fails,
+    so nothing leaves until the registry is fixed (as chat and cloud egress)."""
+    from core.privacy.registry import known_values
+
+    known = known if known is not None else known_values()
+    if not known.ready:
         return True
-    return bool(_FIRST_PERSON.search(_ASSISTANT_ADDRESS.sub(" ", text)))
+    return any(span.certainty == "definite" for span in find_spans(query or "", known))
 
 
 def freshness_intent(query: str) -> int | None:
@@ -100,8 +76,8 @@ def freshness_intent(query: str) -> int | None:
 
     A time phrase ("this week", "recently") holds any general question to its
     window, hard or soft alike: freshness here judges the KB answer and drops no
-    rows. "latest" or "current" hold it to the staleness floor. A personal
-    question has none: how fresh the user's own data is, the web cannot say.
+    rows. "latest" or "current" hold it to the staleness floor. A question
+    holding a key-PII span has none: it does not go to the web as asked.
     """
     if is_personal_query(query):
         return None
@@ -118,10 +94,15 @@ def _clean(text: str) -> str:
     line = lines[0].strip().strip("\"'`") if lines else ""
     if not line or line.upper().rstrip(".").startswith("NONE"):
         return ""
-    line = " ".join(_FIRST_PERSON.sub(" ", _PRIVATE_DATAPOINT.sub(" ", line)).split()[:_MAX_WORDS])
+    from core.privacy.registry import known_values
+
+    known = known_values()
+    if not known.ready:
+        return ""
+    line = " ".join(TOKEN_RE.sub(" ", mask_text(line, known=known)[0]).split()[:_MAX_WORDS])
     # The same test that sends a general question out as asked: a rewrite that
     # still reads as personal does not leave.
-    return "" if is_personal_query(line) else line
+    return "" if is_personal_query(line, known) else line
 
 
 async def _public_fact_query(text: str, prompt: str) -> str | None:
@@ -149,15 +130,14 @@ async def external_query_for(query: str) -> str | None:
 
 
 def is_personal_claim(claim: str) -> bool:
-    return is_personal_query(claim) or bool(_SECOND_PERSON.search(claim or ""))
+    return is_personal_query(claim)
 
 
 async def external_query_for_claim(claim: str) -> str | None:
     """What a web or data-source check of *claim* may send: the claim, a public-fact query, or None.
 
-    Verification checks an answer's claims against the web. A claim from an
-    answer about the user's own data ("your balance is $12,400") follows the
-    same rule as a personal question.
+    Verification checks an answer's claims against the web. A claim holding a
+    key-PII span follows the same rule as such a question.
     """
     if not is_personal_claim(claim):
         return claim

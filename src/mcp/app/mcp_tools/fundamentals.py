@@ -359,35 +359,15 @@ async def pkb_search_filtered(
     so the embedding-search hot path doesn't have to evaluate the
     full collection on every call.
 
-    Privacy filter: unless the dedicated SENSITIVE_DOMAIN_RETRIEVAL_ENABLED
-    opt-in (utils/domain_privacy.py) is on, domain="messages" (iMessage
-    content) is stripped from the requested domains. See docs/PRO_MESSAGES.md.
+    The key_pii read lock (utils/domain_privacy.py) applies before any other
+    narrowing; naming a locked domain is refused, as on every read path.
     """
     from core.agents.query_agent import agent_query  # retrieval-import-allowed: filter-then-retrieve; KB-only
-    from utils.domain_privacy import (
-        SENSITIVE_DOMAINS,
-        sensitive_domains_opted_in,
-        visible_domains,
-    )
+    from utils.domain_privacy import names_read_locked, visible_domains
 
-    # Apply the privacy filter before any other narrowing. Expand
-    # `domains=None` (all domains) to the explicit DOMAINS list so the
-    # filter has something to subtract from.
-    opted_in = sensitive_domains_opted_in()
-    explicit_domains = domains if domains is not None else list(config.DOMAINS)
-    explicit_domains = visible_domains(explicit_domains, include_sensitive=opted_in) or []
-    if not explicit_domains:
-        return {
-            "results": [],
-            "context": "",
-            "confidence": 0.0,
-            "domains_searched": [],
-            "total_results": 0,
-            "filter_applied": {
-                "sensitive_domain_retrieval_enabled": opted_in,
-                "privacy_gated_domains": sorted(SENSITIVE_DOMAINS),
-            },
-        }
+    if names_read_locked(domains):
+        raise PermissionError("consumer_domain_restricted")
+    explicit_domains = visible_domains(domains if domains is not None else list(config.DOMAINS)) or []
     domains = explicit_domains
 
     driver = get_neo4j()

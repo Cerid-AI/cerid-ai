@@ -58,14 +58,60 @@ _MAIL_META_WORDS = frozenset({
 # never walks the whole mailbox.
 _GMAIL_RECENCY_FALLBACK = "in:inbox newer_than:30d"
 
-# Chat fan-out used to ask Gmail about every question. Mail words and a
-# few operators are the gate. "message" and "from" alone are not: they
-# show up in ordinary questions that are not about a mailbox.
-_MAIL_QUERY_RE = re.compile(
-    r"\b(?:e-?mails?|gmail|inbox|mailbox|mails?)\b"
-    r"|\b(?:from|subject|label|filename):",
+# Chat fan-out used to ask Gmail about every question. These words, a few
+# search operators, and a person-shaped "from <name>" / "did <x> write"
+# are the gate. A bare "from" is not: "from the docs" is ordinary English,
+# so the token after "from" has to be a person, not a determiner.
+_MAIL_KEYWORDS = (
+    "attachment",
+    "attachments",
+    "e-mail",
+    "e-mails",
+    "email",
+    "emails",
+    "gmail",
+    "inbox",
+    "mail",
+    "mailbox",
+    "mails",
+    "message",
+    "messages",
+    "replied",
+    "replies",
+    "reply",
+    "sender",
+    "senders",
+    "thread",
+    "threads",
+)
+_MAIL_KEYWORD_RE = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(word) for word in sorted(_MAIL_KEYWORDS, key=len, reverse=True))
+    + r")\b",
     re.IGNORECASE,
 )
+
+# Operators the user typed on purpose. The colon keeps them out of the word list.
+_MAIL_OPERATOR_RE = re.compile(
+    r"\b(?:from|subject|label|filename):",
+    re.IGNORECASE,
+)
+
+# "from Sarah" / "from sarah", not "from the docs" or "from a friend".
+# The boundary sits on every stopword: without it, "a" would swallow "Alice".
+_FROM_STOPWORDS = (
+    "a|all|an|any|her|him|his|it|its|me|my|our|some|that|the|their|"
+    "these|them|this|those|us|you|your"
+)
+_FROM_NAME_RE = re.compile(
+    rf"\bfrom\s+(?!(?:{_FROM_STOPWORDS})\b)[A-Za-z][\w'.-]*",
+    re.IGNORECASE,
+)
+_DID_WRITE_RE = re.compile(r"\bdid\s+\S+\s+write\b", re.IGNORECASE)
+
+# ``domain`` values that name this source or its category. A KB domain such
+# as "general" is not here, so is_relevant still applies to that fan-out.
+_GMAIL_EXPLICIT_SCOPES = frozenset({"email", "gmail", "inbox", "mail"})
 
 # Hydration budget, well inside the fan-out slice (3.0s for the first source,
 # less afterwards). Search costs ~0.65s of that, so 1.5s leaves headroom.
@@ -104,6 +150,7 @@ class GmailDataSource(DataSource):
     # .call_tool("google_workspace", ...)) — lets query_all skip this source
     # without an MCP call while that connector's breaker is OPEN.
     mcp_connector_name = "google_workspace"
+    explicit_scopes = _GMAIL_EXPLICIT_SCOPES
 
     def is_configured(self) -> bool:
         # Configured iff (a) bearer present, (b) Pro-tier gating allows it,
@@ -119,7 +166,16 @@ class GmailDataSource(DataSource):
         )
 
     def is_relevant(self, raw_query: str, keywords: list[str]) -> bool:
-        return bool(_MAIL_QUERY_RE.search(raw_query or ""))
+        # The keyword list is the extracted search terms, which can contain
+        # "email" for a question that is not about a mailbox. The gate reads
+        # the question itself.
+        text = raw_query or ""
+        return bool(
+            _MAIL_KEYWORD_RE.search(text)
+            or _MAIL_OPERATOR_RE.search(text)
+            or _FROM_NAME_RE.search(text)
+            or _DID_WRITE_RE.search(text)
+        )
 
     async def _call_mcp(self, tool_name: str, args: dict[str, Any]) -> Any:
         """Dispatch one tool call to the sibling google-workspace-mcp.

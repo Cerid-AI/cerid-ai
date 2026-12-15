@@ -640,6 +640,12 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "Snowflake/snowflake-arctic-embed
 # truncated dim before the embedder reports its native size.
 EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
 EMBEDDING_ONNX_FILENAME = os.getenv("EMBEDDING_ONNX_FILENAME", "onnx/model.onnx")
+# The weight file the local model server loads for the pinned embedder. When the
+# server's /api/tags exposes no digest, the chunk version stamp is the sha256 of
+# this file (core/utils/embeddings.py::serving_embedding_version).
+EMBEDDING_WEIGHTS_PATH = os.getenv(
+    "EMBEDDING_WEIGHTS_PATH", "/Volumes/Cache/models/retrieval/nomic-embed-text-v1.5.gguf",
+)
 EMBEDDING_MODEL_CACHE_DIR = os.getenv("EMBEDDING_MODEL_CACHE_DIR", "")
 # ONNX Runtime execution providers (shared by embedding model and cross-encoder
 # reranker).  Empty = auto-detect best available; otherwise comma-separated
@@ -722,10 +728,6 @@ VERIFICATION_EXPERT_WEB_MODEL = os.getenv(
 ALLOW_CLOUD_EGRESS_WHEN_LOCAL = (
     os.getenv("ALLOW_CLOUD_EGRESS_WHEN_LOCAL", "true").lower() == "true"
 )
-# The inbox stages (config.stage_profiles.INBOX_STAGES) carry mail bodies and
-# are exempt from that default: a local failure there is the stage's outcome
-# unless this is true, and ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false still wins.
-INBOX_CLOUD_FALLBACK = os.getenv("CERID_INBOX_CLOUD_FALLBACK", "false").lower() == "true"
 
 # ---------------------------------------------------------------------------
 # External (Cross-Model) Verification
@@ -1054,7 +1056,19 @@ SCHEDULE_RETENTION_ENFORCE = os.getenv(
 )
 # Wiki refresh crons (Phase K). Empty string disables (matches sibling SCHEDULE_*).
 SCHEDULE_WIKI_STALE_SWEEP = os.getenv("SCHEDULE_WIKI_STALE_SWEEP", "0 3 * * *")
-SCHEDULE_WIKI_DRIFT_LINT = os.getenv("SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * sun")
+# Daily (was weekly): the lint is both the contradiction resolver and the
+# summary backfill, and a weekly cadence at 50/run could not keep up with
+# findings arriving faster than that.
+SCHEDULE_WIKI_DRIFT_LINT = os.getenv("SCHEDULE_WIKI_DRIFT_LINT", "0 4 * * *")
+# One definition of an "active" entity (mention_count >= this). /health's
+# wiki_freshness and the lint's backfill pass both read it, so the entities
+# health calls active are exactly the ones the scheduler backfills.
+WIKI_ACTIVE_MIN_MENTIONS = int(os.getenv("WIKI_ACTIVE_MIN_MENTIONS", "5"))
+# Per-run cap on the summary backfill (active entities with no summary).
+WIKI_BACKFILL_LIMIT = int(os.getenv("WIKI_BACKFILL_LIMIT", "100"))
+# A refresh that raises this many times in a row without writing a summary
+# leaves its contradiction as needing a human instead of retrying forever.
+WIKI_REFRESH_MAX_FAILURES = int(os.getenv("WIKI_REFRESH_MAX_FAILURES", "3"))
 # Wall-clock budget (seconds) for wiki_stale_sweep's enqueue loop — up to 100
 # candidates with no cap could run unbounded; the sweep now stops enqueueing
 # once this elapses, logging how many were enqueued vs skipped. Skipped
@@ -1339,6 +1353,13 @@ QUENCHFORGE_URL = os.getenv(
 # collapses retrieval. Switching the embed model requires re-embedding the corpus.
 # Leaving it empty makes the client raise + fall back to the ONNX embedder.
 QUENCHFORGE_EMBED_MODEL = os.getenv("QUENCHFORGE_EMBED_MODEL", "")
+# Nomic's trained pair (search_document: on a passage, search_query: on a
+# question). Default off. The embedder reads the environment live. Turn it
+# on only after Cerid and Anneal have both re-embedded; one side on is a
+# different vector space. Anneal follows the same pair.
+NOMIC_EMBED_PREFIX = os.getenv("NOMIC_EMBED_PREFIX", "false").lower() in {
+    "1", "true", "yes", "on",
+}
 # QUENCHFORGE_RERANK_MODEL has NO default either, for a different reason than
 # the embed model: Quenchforge's own RerankModel defaults to "" ("empty disables
 # /v1/rerank"), so a friendly default here guarantees we POST a model name at a
@@ -1489,19 +1510,6 @@ PRIVATE_MODE_ENABLED: bool = os.getenv("CERID_PRIVATE_MODE", "false").lower() ==
 PRIVATE_MODE_LEVEL: int = int(os.getenv("CERID_PRIVATE_MODE_LEVEL", "1"))
 
 # ---------------------------------------------------------------------------
-# Sensitive-Domain Retrieval (messages/imessage) — dedicated opt-in
-# ---------------------------------------------------------------------------
-# Orthogonal to the private-mode isolation ladder above (Task 1.2e): the
-# ladder controls how much of a session is persisted/exposed, while this
-# controls whether privacy-sensitive KB domains (iMessage) are ever eligible
-# to surface in retrieval at all. Defaults OFF — the privacy-safe direction.
-# Runtime-mutable via PATCH /settings (see app/routers/settings.py); a
-# restart resets to the env default, which is also the safe direction.
-SENSITIVE_DOMAIN_RETRIEVAL_ENABLED: bool = os.getenv(
-    "SENSITIVE_DOMAIN_RETRIEVAL_ENABLED", "false",
-).lower() in ("true", "1", "yes")
-
-# ---------------------------------------------------------------------------
 # Privacy — Email Header Anonymization
 # ---------------------------------------------------------------------------
 # When true, From/To/Cc headers in .eml/.mbox files are redacted during
@@ -1582,6 +1590,11 @@ if ENCRYPT_SYNC:
             "while reporting encryption as enabled."
         )
 
+# HMAC key for sensitive-span ids (estate-spans contract): the same value gets
+# the same id in every document. Boot refuses without it once field encryption
+# is on (app.main), because the span store then holds real values.
+CERID_SPAN_KEY: str = os.getenv("CERID_SPAN_KEY", "")
+
 # ---------------------------------------------------------------------------
 # Startup validation — normalize and warn on unrecognized values
 # ---------------------------------------------------------------------------
@@ -1601,6 +1614,43 @@ if CATEGORIZE_MODE not in ("manual", "smart", "pro"):
 #   rate_limits     — path prefix → (max_requests, window_seconds)
 #   allowed_domains — list of KB domains the consumer may query (None = all)
 #   strict_domains  — when True, disables cross-domain affinity bleed
+#   memory_write    — whether the consumer may write memories (POST
+#                     /sdk/v1/memory/extract, and verified-fact promotion from
+#                     thorough POST /sdk/v1/hallucination). When the key is
+#                     absent it is derived: True only if the consumer may
+#                     write the conversations domain (allowed_domains is None,
+#                     or conversations is writable and not a record-typed
+#                     read). Set it explicitly to allow memory writes without
+#                     adding conversations to allowed_domains — that would
+#                     widen reads. _default is explicitly False.
+#   write_domains   — optional list of corpus domains the consumer may write.
+#                     Absent: writes follow allowed_domains minus record_types
+#                     read grants (None = every domain). Present: that list
+#                     intersected with those readable domains; when
+#                     allowed_domains is None, the list itself. [] writes no
+#                     corpus domain. It does not narrow reads, and it is not
+#                     a memory-write grant (that stays memory_write).
+#   write_only_domains — optional list of corpus domains the consumer may
+#                     write and may not read. Unioned after the write_domains
+#                     intersection, in its own order, skipping names already
+#                     present. Absent or [] adds nothing. When that
+#                     intersection is None (every domain), the union stays
+#                     None. The read allow-list does not consult it, and it
+#                     is not a memory-write grant. In these domains delete and
+#                     forget reach only artifacts this consumer alone wrote
+#                     (the artifact's recorded writers): the owner's corpus
+#                     there, and content both wrote, stays out of reach.
+#   sdk_credential_env — optional. The NAME of an env var, never the value.
+#                     When set, a /sdk/v1 request that claims this X-Client-ID
+#                     must also send that variable's value as X-Client-Key
+#                     (hmac.compare_digest in app/middleware/sdk_client_credential.py).
+#                     Missing, mismatched, or an unset/empty variable is 403
+#                     consumer_credential_required or consumer_credential_invalid,
+#                     never 200. Omit the key and the client stays self-asserted:
+#                     that is the migration path, so there is no flag day.
+#                     X-Operator-Key does not satisfy this check. It is the
+#                     operator-record / LLM-passthrough credential, not the
+#                     claim on the client id.
 #
 # "gui" is the default for the cerid-ai React GUI (no header sent).
 # "_default" is the fallback for unrecognized consumer IDs, and is scoped to
@@ -1687,6 +1737,17 @@ CONSUMER_REGISTRY: dict[str, dict] = {
             "anneal_runs",
             "anneal_conversations",
         ],
+        # Writable, and not readable. The read list above stays the four
+        # anneal_* domains. These names are unioned after that intersection.
+        "write_only_domains": [
+            "general",
+            "personal",
+            "calendar",
+            "inbox",
+            "key_pii",
+            # Commercial media links. The book text is not stored here.
+            "media",
+        ],
         "strict_domains": True,      # No bleed into personal/finance/trading/coding data
         "allow_external": False,     # The executor does not fall through to the web
     },
@@ -1698,11 +1759,16 @@ CONSUMER_REGISTRY: dict[str, dict] = {
         "allowed_domains": None,     # Scanner can write to all domains
         "strict_domains": False,
     },
+    # X-Client-ID "webhook" on the /ingest prefix. This is not a gate on
+    # POST /sdk/v1/ingest/webhook/{token}: that receiver authenticates with
+    # the path token (and an optional HMAC) and does not read X-Client-ID.
+    # A third-party sender has no consumer grant to enforce; the drain
+    # writes whatever domain the Source config names.
     "webhook": {
         "rate_limits": {
-            "/ingest": (60, 60),     # 60 req/min — external webhook sources
+            "/ingest": (60, 60),     # 60 req/min — callers that send this client id
         },
-        "allowed_domains": None,     # Webhooks can target any domain
+        "allowed_domains": None,
         "strict_domains": False,
     },
     # Desktop Apple bridge connectors (X-Client-ID sent by ingest-client.ts).
@@ -1757,6 +1823,19 @@ CONSUMER_REGISTRY: dict[str, dict] = {
         "allowed_domains": ["general"],
         "strict_domains": True,
     },
+    # The latency SLO job (tests/test_latency_slo.py) sends this id. Left
+    # unregistered it is _default, whose memory_write is False, so
+    # POST /sdk/v1/memory/extract answers 403 and the budget never runs.
+    # Reads stay on general, the scope _default already gave the probe.
+    "slo-harness": {
+        "rate_limits": {
+            "/agent/": (120, 60),
+            "/sdk/": (120, 60),
+        },
+        "allowed_domains": ["general"],
+        "strict_domains": True,
+        "memory_write": True,
+    },
     "_default": {
         "rate_limits": {
             "/agent/": (120, 60),
@@ -1779,12 +1858,27 @@ CONSUMER_REGISTRY: dict[str, dict] = {
         # consumer's allowed_domains. An unrecognized consumer gets the
         # non-personal general domain and nothing else; widening it is what
         # registering an entry above is for. The /sdk/v1 ingest routes apply
-        # it to writes as well (an unregistered client writes to "general");
-        # ingest outside /sdk/v1 does not read it.
+        # it to writes as well (an unregistered client writes to "general"),
+        # except POST /sdk/v1/ingest/webhook/{token}. That receiver does not
+        # read X-Client-ID — the path token is the credential — so the
+        # allow-list is not a gate on it. Ingest outside /sdk/v1 does not
+        # read it either.
         "allowed_domains": ["general"],
         "strict_domains": True,
+        # Memory writes are a separate grant from the general-domain ingest
+        # this fallback allows. An unregistered client does not extract or
+        # promote memories. Derived value would also be False; set it so the
+        # denial does not depend on the derivation.
+        "memory_write": False,
     },
 }
+
+# POST /client-errors is the browser's local error log when Sentry has no DSN.
+# sendBeacon cannot set X-Client-ID, so the SPA lands on "gui". A registered
+# id whose map lacks this prefix would be unthrottled, so every consumer
+# shares the cap. The browser itself sends at most 10 distinct messages a minute.
+for _consumer in CONSUMER_REGISTRY.values():
+    _consumer["rate_limits"].setdefault("/client-errors", (60, 60))
 
 # Backward-compatible accessor — rate_limit.py reads this shape unchanged.
 CLIENT_RATE_LIMITS: dict[str, dict[str, tuple[int, int]]] = {

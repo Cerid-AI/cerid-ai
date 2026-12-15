@@ -9,6 +9,7 @@ import os
 
 import httpx
 
+from config.key_validation import is_usable_api_key, normalized_api_key
 from errors import ConfigError
 
 logger = logging.getLogger("ai-companion.providers")
@@ -196,8 +197,10 @@ def get_configured_providers() -> list[dict]:
     """Return providers that have API keys set in the environment.
 
     Each entry includes the provider metadata plus:
-    - ``key_set``: whether the env var has a value
+    - ``key_set``: whether the env var holds a usable key
     - ``key_preview``: masked key preview (first 4 + last 4 chars)
+
+    A placeholder or malformed value is omitted, the same as an unset key.
     """
     results = []
     for name, entry in PROVIDER_REGISTRY.items():
@@ -214,8 +217,8 @@ def get_configured_providers() -> list[dict]:
             })
             continue
 
-        api_key = os.getenv(env_var, "").strip().strip('"').strip("'")
-        if api_key:
+        api_key = normalized_api_key(os.getenv(env_var))
+        if is_usable_api_key(api_key):
             # Mask key: show first 4 and last 4 chars
             if len(api_key) > 8:
                 preview = f"{api_key[:4]}...{api_key[-4:]}"

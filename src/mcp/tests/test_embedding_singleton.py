@@ -86,26 +86,25 @@ def test_get_embedder_returns_singleton_instance():
 
 
 def test_get_embedder_is_not_called_multiple_times_for_construction(monkeypatch):
-    """Only one ``OnnxEmbeddingFunction`` instance is ever constructed, even
-    under heavy concurrent access.
+    """Only one embedder instance is ever constructed, even under repeated calls.
 
-    Simulate this by spying on the class constructor and hammering
-    ``get_embedder()`` from many loops — we must see exactly one
-    construction.
+    ``get_embedder`` constructs ``PinnedWidthEmbeddingFunction`` (an
+    ``OnnxEmbeddingFunction``). Spy on that class: the name
+    ``OnnxEmbeddingFunction`` is no longer what the singleton instantiates.
     """
     import core.utils.embeddings as emb
 
     emb._reset_singleton_for_testing()
 
     call_count = {"n": 0}
-    orig_cls = emb.OnnxEmbeddingFunction
+    orig_cls = emb.PinnedWidthEmbeddingFunction
 
     class _CountingOnnx(orig_cls):
         def __init__(self, *args, **kwargs):
             call_count["n"] += 1
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(emb, "OnnxEmbeddingFunction", _CountingOnnx)
+    monkeypatch.setattr(emb, "PinnedWidthEmbeddingFunction", _CountingOnnx)
 
     with patch.object(emb.config, "EMBEDDING_MODEL", "Snowflake/snowflake-arctic-embed-m-v1.5"):
         with patch.object(emb.config, "EMBEDDING_ONNX_FILENAME", "onnx/model.onnx"):
@@ -115,7 +114,7 @@ def test_get_embedder_is_not_called_multiple_times_for_construction(monkeypatch)
                         emb.get_embedder()
 
     assert call_count["n"] == 1, (
-        f"Expected exactly 1 OnnxEmbeddingFunction construction, saw {call_count['n']} — "
+        f"Expected exactly 1 PinnedWidthEmbeddingFunction construction, saw {call_count['n']} — "
         "singleton lock is broken."
     )
     emb._reset_singleton_for_testing()

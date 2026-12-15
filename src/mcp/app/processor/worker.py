@@ -44,6 +44,7 @@ from core.routing.egress import cloud_egress_refused
 from core.utils.cpu import effective_cpu_count as _effective_cpu_count
 from core.utils.internal_llm import llm_call_override
 from core.utils.swallowed import log_swallowed_error
+from core.utils.tracing import background_request_id
 
 logger = logging.getLogger("ai-companion.processor.worker")
 
@@ -201,7 +202,8 @@ class ProcessorWorker:
                     continue
 
                 # Dispatch
-                await self._execute(record)
+                with background_request_id(record.id):
+                    await self._execute(record)
 
             except asyncio.CancelledError:
                 break

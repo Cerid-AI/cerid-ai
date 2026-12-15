@@ -15,6 +15,8 @@ when the store embeds server-side.
 
 from __future__ import annotations
 
+import hashlib
+
 import httpx
 import pytest
 
@@ -24,6 +26,17 @@ QF_MODEL = "nomic-embed-text-v1.5"
 ONNX_MODEL = "Snowflake/snowflake-arctic-embed-m-v1.5"
 ONNX_PIN = emb._PINNED_REVISIONS[ONNX_MODEL]
 SERVER = "http://embed-server.test:11434"
+
+
+WEIGHTS_BYTES = b"nomic-embed-text-v1.5 weights"
+WEIGHTS_SHA = hashlib.sha256(WEIGHTS_BYTES).hexdigest()
+
+
+@pytest.fixture(autouse=True)
+def _weights_file(monkeypatch, tmp_path):
+    path = tmp_path / "nomic-embed-text-v1.5.gguf"
+    path.write_bytes(WEIGHTS_BYTES)
+    monkeypatch.setattr(emb.config, "EMBEDDING_WEIGHTS_PATH", str(path))
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +82,7 @@ class TestLocalServerVersion:
         _local_server(monkeypatch)
         _serve(monkeypatch, {"/api/version": (200, {"version": "cerid-mlx-7"})})
 
-        assert emb.serving_embedding_version() == f"{QF_MODEL}@cerid-mlx-7"
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@{WEIGHTS_SHA}"
 
     def test_stamp_carries_model_and_server_version(self, monkeypatch):
         _local_server(monkeypatch)
@@ -77,7 +90,7 @@ class TestLocalServerVersion:
 
         assert emb.embedding_stamp("coding") == {
             "embedding_model": QF_MODEL,
-            "embedding_model_version": f"{QF_MODEL}@cerid-mlx-7",
+            "embedding_model_version": f"{QF_MODEL}@{WEIGHTS_SHA}",
         }
 
     def test_quenchforge_uses_the_model_digest_when_exposed(self, monkeypatch):
@@ -94,6 +107,16 @@ class TestLocalServerVersion:
         assert emb.serving_embedding_version() == f"{QF_MODEL}@sha256:abc123"
 
     def test_quenchforge_falls_back_to_its_version_without_a_digest(self, monkeypatch):
+        _local_server(monkeypatch, "bge-m3")
+        _serve(monkeypatch, {
+            "/api/version": (404, {"error": "no such route"}),
+            "/": (200, {"service": "quenchforge", "version": "0.93.8"}),
+            "/api/tags": (200, {"models": [{"name": "bge-m3"}]}),
+        })
+
+        assert emb.serving_embedding_version() == "bge-m3@quenchforge-0.93.8"
+
+    def test_pinned_model_without_a_digest_stamps_the_weight_file_sha256(self, monkeypatch):
         _local_server(monkeypatch)
         _serve(monkeypatch, {
             "/api/version": (404, {"error": "no such route"}),
@@ -101,7 +124,34 @@ class TestLocalServerVersion:
             "/api/tags": (200, {"models": [{"name": QF_MODEL}]}),
         })
 
-        assert emb.serving_embedding_version() == f"{QF_MODEL}@quenchforge-0.93.8"
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@{WEIGHTS_SHA}"
+        assert len(WEIGHTS_SHA) == 64
+
+    def test_a_server_digest_wins_over_the_weight_file(self, monkeypatch):
+        _local_server(monkeypatch)
+        _serve(monkeypatch, {
+            "/api/version": (200, {"version": "cerid-mlx-7"}),
+            "/api/tags": (200, {"models": [{"name": QF_MODEL, "digest": "sha256:abc"}]}),
+        })
+
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@sha256:abc"
+
+    def test_the_weight_file_is_hashed_once_per_process(self, monkeypatch, tmp_path):
+        _local_server(monkeypatch)
+        _serve(monkeypatch, {"/api/version": (200, {"version": "cerid-mlx-7"})})
+        first = emb.serving_embedding_version()
+        (tmp_path / "nomic-embed-text-v1.5.gguf").write_bytes(b"changed on disk")
+        emb._serving_version_cache.clear()
+
+        assert emb.serving_embedding_version() == first
+
+    def test_an_unreadable_weight_file_is_unknown_and_not_cached(self, monkeypatch, tmp_path):
+        _local_server(monkeypatch)
+        _serve(monkeypatch, {"/api/version": (200, {"version": "cerid-mlx-7"})})
+        monkeypatch.setattr(emb.config, "EMBEDDING_WEIGHTS_PATH", str(tmp_path / "missing.gguf"))
+        emb._reset_serving_version_cache_for_testing()
+
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@unknown"
 
     def test_unreachable_server_is_unknown_and_not_cached(self, monkeypatch):
         _local_server(monkeypatch)
@@ -110,7 +160,7 @@ class TestLocalServerVersion:
         assert emb.serving_embedding_version() == f"{QF_MODEL}@unknown"
 
         server.routes["/api/version"] = (200, {"version": "cerid-mlx-8"})
-        assert emb.serving_embedding_version() == f"{QF_MODEL}@cerid-mlx-8"
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@{WEIGHTS_SHA}"
 
 
 class TestCachedPerServingIdentity:
@@ -121,21 +171,21 @@ class TestCachedPerServingIdentity:
         emb.serving_embedding_version()
         emb.serving_embedding_version()
 
-        assert server.calls == [f"{SERVER}/api/version"]
+        assert server.calls == [f"{SERVER}/api/version", f"{SERVER}/api/tags"]
 
     def test_a_different_served_model_invalidates(self, monkeypatch):
         _local_server(monkeypatch)
         server = _serve(monkeypatch, {"/api/version": (200, {"version": "cerid-mlx-7"})})
-        assert emb.serving_embedding_version() == f"{QF_MODEL}@cerid-mlx-7"
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@{WEIGHTS_SHA}"
 
         monkeypatch.setenv("QUENCHFORGE_EMBED_MODEL", "bge-m3")
         assert emb.serving_embedding_version() == "bge-m3@cerid-mlx-7"
-        assert len(server.calls) == 2
+        assert len(server.calls) == 3
 
     def test_switching_to_the_local_leg_invalidates(self, monkeypatch):
         _local_server(monkeypatch)
         _serve(monkeypatch, {"/api/version": (200, {"version": "cerid-mlx-7"})})
-        assert emb.serving_embedding_version() == f"{QF_MODEL}@cerid-mlx-7"
+        assert emb.serving_embedding_version() == f"{QF_MODEL}@{WEIGHTS_SHA}"
 
         monkeypatch.setenv("EMBEDDINGS_PROVIDER", "sidecar")
         monkeypatch.setattr(emb.config, "EMBEDDING_MODEL", ONNX_MODEL)

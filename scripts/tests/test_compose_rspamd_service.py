@@ -4,16 +4,20 @@
 
 It lived in stacks/rspamd as a loopback-only sidecar. Inside ai-companion-mcp
 ``127.0.0.1:11333`` is the container's own loopback, so every scan was refused.
-The service joins the stack network as ``rspamd`` with no host port; the
-overlays rename it the way they rename every other pinned container.
+The scan port stays unpublished. The controller /metrics port is published
+on host loopback only. The overlays rename the container the way they rename
+every other pinned container.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
+_CONTROLLER_PORT = "127.0.0.1:${CERID_PORT_RSPAMD_CONTROLLER:-11334}:11334"
+_QUOTED_SECRET = re.compile(r"(?i)\b(password|secret|token)\s*=\s*['\"]")
 
 
 def _services(name: str) -> dict:
@@ -26,9 +30,20 @@ def test_rspamd_is_a_pinned_service_on_the_stack_network() -> None:
     assert image.startswith("rspamd/rspamd:") and not image.endswith(":latest")
     assert "llm-network" in rspamd["networks"]
     assert not rspamd.get("profiles"), "triage needs it; it starts with the stack"
-    assert "ports" not in rspamd, "the API reaches it by name; nothing on the host needs the port"
+    ports = rspamd["ports"]
+    assert ports == [_CONTROLLER_PORT]
+    assert all(str(port).startswith("127.0.0.1:") for port in ports)
+    assert all(":11333" not in str(port) for port in ports)
+    assert "RSPAMD_CONTROLLER_PASSWORD=${CERID_RSPAMD_CONTROLLER_PASSWORD:-}" in rspamd["environment"]
     assert "healthcheck" in rspamd
     assert any(v.startswith("./stacks/rspamd/local.d:") and v.endswith(":ro") for v in rspamd["volumes"])
+
+
+def test_controller_metrics_password_comes_from_the_environment() -> None:
+    text = (REPO / "stacks" / "rspamd" / "local.d" / "worker-controller.inc").read_text()
+    assert "enabled = true;" in text
+    assert "env.CONTROLLER_PASSWORD" in text
+    assert _QUOTED_SECRET.search(text) is None
 
 
 def test_rspamd_is_renamed_by_every_overlay_that_renames_the_stack() -> None:

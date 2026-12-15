@@ -21,13 +21,39 @@
  */
 
 // Client
-export { CeridClient, KBResource, VerifyResource, MemoryResource, SystemResource, LLMResource } from "./client.js";
+export {
+  CeridClient,
+  KBResource,
+  VerifyResource,
+  MemoryResource,
+  SystemResource,
+  LLMResource,
+  SpansResource,
+  HubResource,
+  ConversationsResource,
+} from "./client.js";
 
 // Types
 export type {
   CeridClientOptions,
   QueryRequest,
   QueryResponse,
+  QuerySource,
+  SpanKind,
+  SpanStatsResponse,
+  SpanCandidate,
+  SettleSpanRequest,
+  SettleSpanResponse,
+  UnmaskSpansResponse,
+  MaskTextsResponse,
+  RegistryEntryKind,
+  RegistryEntryResponse,
+  RegistryListResponse,
+  ArtifactListParams,
+  ConversationTurn,
+  ConversationWrite,
+  ConversationWriteResponse,
+  ConversationExport,
   HallucinationCheckRequest,
   HallucinationResponse,
   MemoryExtractRequest,

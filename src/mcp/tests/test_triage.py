@@ -219,7 +219,10 @@ class TestExtractMetadataNode:
         mock_extract.return_value = {}
         state = _base_state(tags="important,review")
         result = extract_metadata_node(state)
-        assert result["metadata"]["tags"] == "important,review"
+        # Caller tags fold into tags_json, the key retrieval reads. The raw
+        # "tags" chroma key is not written.
+        assert result["metadata"]["tags_json"] == '["important", "review"]'
+        assert "tags" not in result["metadata"]
 
 
 # E1 CR-063: TestChunkNode was removed with the dead chunk_node — the triage

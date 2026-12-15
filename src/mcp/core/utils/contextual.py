@@ -32,6 +32,7 @@ ingest) — and is recorded via ``log_swallowed_error``.
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -57,7 +58,9 @@ def _run_coro_isolated(coro):
     calling thread's event-loop state.
 
     Uses a thread-pool worker with a dedicated new loop so
-    ``asyncio.get_event_loop()`` on the caller's thread is unaffected.
+    ``asyncio.get_event_loop()`` on the caller's thread is unaffected. The
+    worker runs in a copy of the caller's context, so the LLM call keeps the
+    request id the model server logs.
     """
     def _runner():
         loop = asyncio.new_event_loop()
@@ -68,7 +71,7 @@ def _run_coro_isolated(coro):
             loop.close()
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(_runner).result()
+        return executor.submit(contextvars.copy_context().run, _runner).result()
 
 
 def contextualize_chunks(

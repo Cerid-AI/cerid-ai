@@ -15,7 +15,7 @@ exports[`VerifiedResponse — error state > snapshot matches error state 1`] = `
     >
       <svg
         aria-hidden="true"
-        class="lucide lucide-circle-alert lucide-alert-circle h-4 w-4"
+        class="lucide lucide-circle-exclamation-point lucide-alert-circle lucide-circle-alert h-4 w-4"
         fill="none"
         height="24"
         stroke="currentColor"
@@ -180,7 +180,7 @@ exports[`VerifiedResponse — settled state, multiple bands > snapshot matches m
               r="10"
             />
             <path
-              d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"
+              d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5"
             />
             <path
               d="M12 17h.01"

@@ -20,6 +20,9 @@ from pathlib import Path
 
 import mlx.core as mx
 
+# Texts evaluated together. serve.py steps the chat queue between batches.
+BATCH = 16
+
 _WHITESPACE = set(range(0x09, 0x0E)) | set(range(0x2000, 0x200B)) | {
     0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
 }
@@ -183,18 +186,32 @@ class NomicBertEmbedder:
         pooled = x[0] if self.pooling == "cls" else mx.mean(x, axis=0)
         return pooled / mx.maximum(mx.linalg.norm(pooled), 1e-12)
 
-    def embed(self, texts: list[str], truncate: bool = True) -> tuple[list[list[float]], int]:
-        vectors = []
-        total = 0
-        for text in texts:
-            ids = self.tokenize(text)
-            if len(ids) > self.max_tokens:
-                if not truncate:
-                    raise ValueError(
-                        f"input is {len(ids)} tokens, over the {self.max_tokens}-token context"
-                    )
-                ids = ids[: self.max_tokens - 1] + [self.sep]
-            total += len(ids)
-            vectors.append(self._forward(ids))
+    def ids(self, text: str, truncate: bool = True) -> list[int]:
+        """Token ids for one text, cut to the context unless truncate is False."""
+        ids = self.tokenize(text)
+        if len(ids) > self.max_tokens:
+            if not truncate:
+                raise ValueError(
+                    f"input is {len(ids)} tokens, over the {self.max_tokens}-token context"
+                )
+            ids = ids[: self.max_tokens - 1] + [self.sep]
+        return ids
+
+    def embed_ids(self, batch: list[list[int]]) -> list[list[float]]:
+        """Vectors for one micro-batch of tokenized texts, evaluated together.
+
+        Each text is its own forward pass, so a vector does not depend on the
+        batch it was evaluated in. The batch bounds how much of the graph is
+        alive at once: one evaluation over 256 texts of 4 KiB left 16.6 GiB in
+        MLX's buffer cache.
+        """
+        vectors = [self._forward(ids) for ids in batch]
         mx.eval(vectors)
-        return [v.tolist() for v in vectors], total
+        return [v.tolist() for v in vectors]
+
+    def embed(self, texts: list[str], truncate: bool = True, batch: int = BATCH) -> tuple[list[list[float]], int]:
+        ids = [self.ids(text, truncate) for text in texts]
+        vectors: list[list[float]] = []
+        for start in range(0, len(ids), batch):
+            vectors.extend(self.embed_ids(ids[start : start + batch]))
+        return vectors, sum(len(i) for i in ids)

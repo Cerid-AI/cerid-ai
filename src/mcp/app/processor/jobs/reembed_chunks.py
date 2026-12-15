@@ -30,13 +30,16 @@ pin, not necessarily the producer, and stamping it here is how ~700
 nomic-produced chunks came to say Snowflake.
 
 ``restamp_only=True`` fixes exactly that mislabel without re-embedding: for
-each stale chunk it re-embeds the text with the serving embedder and, when
-the stored vector is already in the serving space (the boot probe's check,
-``app.startup.invariants.in_serving_space``), rewrites only the two stamp
-fields. A vector the serving embedder cannot reproduce keeps its old stamp
-and is counted ``out_of_serving_space`` — a restamp must never claim a
-vector it did not produce; re-embed those. ``dry_run=True`` does the same
-walk and writes nothing, reporting counts per current stamp value.
+each stale chunk it re-embeds the text the chunk was embedded from (a layout
+chunk's title and body, not the stored source header — the same check as
+``probe_vector_space``) and, when the stored vector is already in the serving
+space, rewrites only the two stamp fields. A vector the serving embedder
+cannot reproduce keeps its old stamp and is counted ``out_of_serving_space``.
+A pre-change layout row whose title is not on the chunk and whose score sits
+in the same-model wrong-text band is ``unverifiable``: it is not restamped
+and it is not counted out of space. A restamp must never claim a vector it
+did not produce; re-embed those. ``dry_run=True`` does the same walk and
+writes nothing, reporting counts per current stamp value.
 
 Chunk TEXT never changes, so BM25 / SPLADE sparse indexes (which index
 over text, not vectors) are untouched — no re-index call here, unlike
@@ -54,11 +57,18 @@ from decimal import Decimal
 from typing import Any
 
 import config
-from app.startup.invariants import in_serving_space
+from app.startup.invariants import (
+    _IN_SPACE,
+    _OUT_OF_SPACE,
+    judge_vector_space,
+    texts_for_space_check,
+)
 from core.processor.cost import CostEstimate
 from core.processor.job import BaseJob, JobResult, ProgressCallback
 from core.processor.priority import Priority
 from core.utils.embeddings import (
+    assert_chunk_write_allowed,
+    embedding_version_is_current,
     get_embedding_function,
     serving_embedding_model,
     serving_embedding_version,
@@ -91,6 +101,7 @@ class DomainOutcome:
     skipped: int = 0
     in_serving_space: int = 0
     out_of_serving_space: int = 0
+    unverifiable: int = 0
     failed_offsets: list[int] = field(default_factory=list)
     by_stamp: dict[str, dict[str, int]] = field(default_factory=dict)
 
@@ -174,6 +185,7 @@ class ReembedChunksJob(BaseJob):
             totals.skipped += out.skipped
             totals.in_serving_space += out.in_serving_space
             totals.out_of_serving_space += out.out_of_serving_space
+            totals.unverifiable += out.unverifiable
             await progress_cb((i + 1) / len(domains))
 
         # Re-embedding changes vector geometry for every affected domain, so
@@ -201,10 +213,10 @@ class ReembedChunksJob(BaseJob):
             )
         logger.info(
             "reembed_chunks.done domains=%s processed=%d reembedded=%d restamped=%d "
-            "skipped=%d out_of_serving_space=%d force=%s restamp_only=%s dry_run=%s "
-            "target=%s truncated=%s",
+            "skipped=%d out_of_serving_space=%d unverifiable=%d force=%s restamp_only=%s "
+            "dry_run=%s target=%s truncated=%s",
             domains, totals.processed, totals.reembedded, totals.restamped,
-            totals.skipped, totals.out_of_serving_space, self._force,
+            totals.skipped, totals.out_of_serving_space, totals.unverifiable, self._force,
             self._restamp_only, self._dry_run, target, truncated_domains,
         )
         return JobResult(
@@ -218,6 +230,7 @@ class ReembedChunksJob(BaseJob):
                 "skipped": totals.skipped,
                 "in_serving_space": totals.in_serving_space,
                 "out_of_serving_space": totals.out_of_serving_space,
+                "unverifiable": totals.unverifiable,
                 "by_domain": by_domain,
                 "target": target,
                 "force": self._force,
@@ -292,7 +305,7 @@ class ReembedChunksJob(BaseJob):
             for cid, doc, meta, emb in zip(ids, documents, metadatas, embeddings, strict=True):
                 out.processed += 1
                 current_meta = dict(meta or {})
-                if not self._force and current_meta.get("embedding_model_version") == target_version:
+                if not self._force and embedding_version_is_current(current_meta.get("embedding_model_version"), target_version):
                     out.skipped += 1
                     continue
                 stale.append((cid, doc, current_meta, emb))
@@ -320,6 +333,7 @@ class ReembedChunksJob(BaseJob):
         out: DomainOutcome,
     ) -> None:
         target = self._target_stamp()
+        assert_chunk_write_allowed()
         ids = [cid for cid, _, _, _ in stale]
         docs = [doc for _, doc, _, _ in stale]
         metas = [{**meta, **target} for _, _, meta, _ in stale]
@@ -349,14 +363,23 @@ class ReembedChunksJob(BaseJob):
     ) -> None:
         target = self._target_stamp()
         embed = get_embedding_function()
-        fresh: list[Any]
+        plans = [texts_for_space_check(doc, meta) for _, doc, meta, _ in stale]
+        fresh_rows: list[Any] | None
+        spans: list[tuple[int, int]]
         if embed is None:
             # Store-side embedding: nothing in this process can reproduce a
             # stored vector, so nothing can be shown to be in the serving space.
-            fresh = [None] * len(stale)
+            fresh_rows = None
+            spans = [(0, 0)] * len(stale)
         else:
+            flat: list[str] = []
+            spans = []
+            for plan in plans:
+                start = len(flat)
+                flat.extend(plan.candidates)
+                spans.append((start, len(flat)))
             try:
-                fresh = list(await asyncio.to_thread(embed, [doc for _, doc, _, _ in stale]))
+                fresh_rows = list(await asyncio.to_thread(embed, flat))
             except Exception as exc:  # noqa: BLE001 — one bad batch must not abort the domain
                 log_swallowed_error(
                     "app.processor.jobs.reembed_chunks.restamp_embed", exc,
@@ -364,21 +387,29 @@ class ReembedChunksJob(BaseJob):
                 )
                 out.failed_offsets.append(offset)
                 return
+            if len(fresh_rows) != len(flat):
+                out.failed_offsets.append(offset)
+                return
 
         ids: list[str] = []
         metas: list[dict[str, Any]] = []
-        for (cid, _, meta, stored), vec in zip(stale, fresh, strict=True):
+        for (cid, _, meta, stored), plan, (start, end) in zip(stale, plans, spans, strict=True):
+            fresh = [None] if fresh_rows is None else fresh_rows[start:end]
+            verdict, _sim = judge_vector_space(stored, fresh, exact=plan.exact)
             bucket = out.by_stamp.setdefault(
                 _stamp_key(meta), {"in_serving_space": 0, "out_of_serving_space": 0},
             )
-            if stored is not None and vec is not None and in_serving_space(stored, vec):
+            if verdict == _IN_SPACE:
                 bucket["in_serving_space"] += 1
                 out.in_serving_space += 1
                 ids.append(cid)
                 metas.append({**meta, **target})
-            else:
+            elif verdict == _OUT_OF_SPACE:
                 bucket["out_of_serving_space"] += 1
                 out.out_of_serving_space += 1
+            else:
+                out.unverifiable += 1
+                bucket["unverifiable"] = bucket.get("unverifiable", 0) + 1
 
         if self._dry_run or not ids:
             return

@@ -22,6 +22,7 @@ import {
 import { TrustScoreChip } from "@/components/trust-score"
 import { BackendStatusPill } from "@/components/layout/backend-status-pill"
 import { LicenseStatusBadge } from "@/components/settings/license-notice"
+import { AppVersionLabel } from "@/components/layout/app-version"
 
 const SERVICE_INFO: Record<string, { purpose: string; tech: string }> = {
   chromadb: { purpose: "Vector embeddings & semantic search", tech: "ChromaDB" },
@@ -154,21 +155,22 @@ export function StatusBar({
           </TooltipContent>
         </Tooltip>
 
-        {portAccess === "open" && (
+        {portAccess === "local-session" && (
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="cursor-default rounded bg-yellow-500/20 px-1.5 py-0.5 text-label-xs font-semibold text-yellow-700 dark:text-yellow-400">
-                Port open: no sign-in
+                Local session: no sign-in password
               </span>
             </TooltipTrigger>
             <TooltipContent side="top" className="max-w-xs space-y-1">
-              <p className="font-medium">This port has no sign-in</p>
+              <p className="font-medium">This port uses a local session</p>
               <p className="text-muted-foreground">
-                No sign-in password is set, so any process on this machine can use the API
-                through this port.
+                Only a browser on this machine can use this port. A sign-in password is
+                needed for LAN access.
               </p>
               <p className="text-muted-foreground">
-                Set CERID_PORTAL_PASSWORD in .env and restart to require a sign-in.
+                Set CERID_PORTAL_PASSWORD in .env and restart to allow sign-in from other
+                devices.
               </p>
             </TooltipContent>
           </Tooltip>
@@ -380,9 +382,9 @@ export function StatusBar({
           </Tooltip>
         )}
 
-        {/* Credits indicator — pushed to the right */}
-        {credits?.configured && (
-          <div className="ml-auto">
+        {/* Credits and the release version — pushed to the right */}
+        <div className="ml-auto flex items-center gap-3">
+          {credits?.configured && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <a
@@ -393,11 +395,16 @@ export function StatusBar({
                     "cursor-pointer font-medium tabular-nums transition-colors hover:underline",
                     credits.status === "ok" && "text-green-600 dark:text-green-400",
                     credits.status === "low" && "text-yellow-600 dark:text-yellow-400",
-                    credits.status === "exhausted" && "text-red-600 dark:text-red-400",
-                    (credits.status === "error" || credits.balance == null) && "text-muted-foreground",
+                    (credits.status === "exhausted" || credits.status === "invalid_key") &&
+                      "text-red-600 dark:text-red-400",
+                    (credits.status === "error" ||
+                      (credits.balance == null && credits.status !== "invalid_key")) &&
+                      "text-muted-foreground",
                   )}
                 >
-                  {credits.status === "exhausted" ? (
+                  {credits.status === "invalid_key" ? (
+                    "Invalid API key"
+                  ) : credits.status === "exhausted" ? (
                     "Credits exhausted"
                   ) : credits.balance != null ? (
                     `$${credits.balance.toFixed(2)}`
@@ -424,8 +431,9 @@ export function StatusBar({
                 <p className="text-muted-foreground">Click to add credits</p>
               </TooltipContent>
             </Tooltip>
-          </div>
-        )}
+          )}
+          <AppVersionLabel />
+        </div>
       </div>
     </TooltipProvider>
   )

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from core.utils.swallowed import log_swallowed_error
@@ -60,8 +61,14 @@ def record_fallback(
             ev["served_by"] = served_by or "fallback"
             ev["degraded"] = True
             ev["detail"] = (detail or "")[:200]
-            ev["last_event_ts"] = time.time()
+            now = time.time()
+            ev["last_event_ts"] = now
             ev["fallback_count"] = int(ev.get("fallback_count", 0)) + 1
+            # Sticky: record_success clears ``degraded`` but must not erase the
+            # last-fallback evidence, or a count with no cause is all that's left.
+            ev["last_fallback_target"] = ev["served_by"]
+            ev["last_fallback_reason"] = ev["detail"]
+            ev["last_fallback_at"] = now
     except Exception as exc:  # noqa: BLE001 — observability must never break the caller
         log_swallowed_error(__name__, exc)
 
@@ -90,6 +97,12 @@ def record_success(workload: str, *, provider: str, model: str = "") -> None:
         log_swallowed_error(__name__, exc)
 
 
+def _iso(ts: Any) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+
+
 def _status_for(ev: dict[str, Any], now: float) -> dict[str, Any]:
     # A degradation stands until a SUCCESS clears it. It used to expire after
     # 15 minutes of quiet, which erased the signal on a low-traffic instance
@@ -105,6 +118,9 @@ def _status_for(ev: dict[str, Any], now: float) -> dict[str, Any]:
         "degraded": degraded,
         "detail": ev.get("detail", "") if degraded else "",
         "fallback_count": int(ev.get("fallback_count", 0)),
+        "last_fallback_target": ev.get("last_fallback_target", ""),
+        "last_fallback_reason": ev.get("last_fallback_reason", ""),
+        "last_fallback_at": _iso(ev.get("last_fallback_at")),
         "age_s": round(age, 1),
     }
 
@@ -145,6 +161,10 @@ def annotate_block(workload: str, block: dict[str, Any]) -> dict[str, Any]:
         if snap["degraded"] and snap["detail"]:
             block["degraded_detail"] = snap["detail"]
         block["fallback_count"] = snap["fallback_count"]
+        if snap["fallback_count"]:
+            block["last_fallback_target"] = snap["last_fallback_target"]
+            block["last_fallback_reason"] = snap["last_fallback_reason"]
+            block["last_fallback_at"] = snap["last_fallback_at"]
     except Exception:  # noqa: BLE001 — observability fallback
         block.setdefault("degraded", False)
     return block

@@ -368,7 +368,7 @@ async def agent_query_endpoint(req: AgentQueryRequest, request: Request):
     # open after 2s with a distinct queued reason — not the 20s budget copy.
     try:
         async with KB_POOL.acquire(timeout=2.0):
-            return await _agent_query_inner(req, request)
+            result = await _agent_query_inner(req, request)
     except PoolTimeout:
         logger.warning(
             "agent query pool acquire timed out (pool=%s timeout=%.1fs)",
@@ -382,6 +382,14 @@ async def agent_query_endpoint(req: AgentQueryRequest, request: Request):
             "Retrieval is queued behind other knowledge queries. Retry in a moment."
         )
         return env.to_dict()
+    # A restricted read errors; an empty 200 reads as "nothing indexed".
+    # Same 403 as /query and /sdk/v1/query.
+    if isinstance(result, dict) and result.get("retrieval_reason") == "consumer_domain_restricted":
+        raise HTTPException(
+            status_code=403,
+            detail={"retrieval_reason": "consumer_domain_restricted", "retrieval_skipped": True},
+        )
+    return result
 
 
 def _empty_agent_query_envelope() -> dict[str, Any]:
@@ -482,6 +490,15 @@ async def _agent_query_inner(req: AgentQueryRequest, request: Request):
         scope_strict = bool(req.strict_domains or consumer_strict)
         strict_domains = bool(scope_strict or req.domains)
         consumer_scope = ",".join(sorted(allowed_domains)) if allowed_domains else "__all__"
+        # key_pii is read only under the caller's own key_pii_domains grant.
+        # Checked before the cache and before either retrieval mode.
+        from utils.domain_privacy import names_read_locked
+        if names_read_locked(req.domains, client_id):
+            return {
+                **_empty_agent_query_envelope(),
+                "retrieval_skipped": True,
+                "retrieval_reason": "consumer_domain_restricted",
+            }
 
         has_context = bool(req.conversation_messages)
         domain_key = f"{','.join(sorted(req.domains)) if req.domains else 'all'}|rerank={req.use_reranking}"
@@ -779,10 +796,10 @@ async def hallucination_check_endpoint(req: HallucinationCheckRequest, request: 
 
     ctx = build_request_context(client_id=request.headers.get("x-client-id", "gui"))
     with verification_scope(ctx):
-        return await _hallucination_check(req)
+        return await _hallucination_check(req, memory_write=ctx.allows_memory_write())
 
 
-async def _hallucination_check(req: HallucinationCheckRequest):
+async def _hallucination_check(req: HallucinationCheckRequest, *, memory_write: bool = True):
     try:
         # Fast mode bypasses the cross-model NLI pipeline entirely — the
         # handler runs claim extraction (the unique value this endpoint
@@ -844,7 +861,11 @@ async def _hallucination_check(req: HallucinationCheckRequest):
             model=req.model,
             user_query=req.user_query,
             expert_mode=req.expert_mode,
-            create_memory_fn=_verified_memory_fn(create_memory_node),
+            # None, not a no-op callable, skips promote_verified_facts entirely.
+            # The GUI (client id gui, memory_write derived true) still promotes.
+            create_memory_fn=(
+                _verified_memory_fn(create_memory_node) if memory_write else None
+            ),
             persist_report=persist_report,
             source_artifact_ids=req.source_artifact_ids or None,
         )
@@ -1346,7 +1367,14 @@ async def verify_stream_endpoint(req: VerifyStreamRequest, request: Request):
                 conversation_history=req.conversation_history,
                 expert_mode=req.expert_mode,
                 source_artifact_ids=req.source_artifact_ids,
-                create_memory_fn=_verified_memory_fn(_create_mem_fn),
+                # Same grant as /agent/hallucination. gui derives true, so the
+                # GUI stream still promotes; a consumer without memory_write
+                # gets the verification events and no memory write.
+                create_memory_fn=(
+                    _verified_memory_fn(_create_mem_fn)
+                    if verify_ctx.allows_memory_write()
+                    else None
+                ),
                 save_report_fn=_save_report_fn,
                 persist_report=persist_report,
                 merge_claim_index=req.single_claim_index,

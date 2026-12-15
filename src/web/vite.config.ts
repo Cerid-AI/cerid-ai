@@ -4,14 +4,24 @@
 import path from "path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
+import { loadEnv } from "vite"
 import { defineConfig } from "vitest/config"
 import pkg from "./package.json"
+import { FEATURE_TIER_ENV, tierDocumentTitlePlugin } from "./src/lib/tier-document-title.ts"
 
-export default defineConfig({
-  // The version the built app reports to Sentry. VITE_APP_VERSION is passed
-  // through docker-compose as ${VITE_APP_VERSION:-} and nothing ever set it, so
-  // every production release tagged itself "dev". Baking package.json's version
-  // makes the release real by default; the runtime env still wins when set.
+export default defineConfig(({ mode }) => {
+  // Shell override wins over a mode env file. Unset stays the community default
+  // inside tierDocumentTitlePlugin (see src/lib/tier-document-title.ts).
+  const fromProcess = process.env[FEATURE_TIER_ENV]
+  const fromFile = loadEnv(mode, __dirname, "VITE_")[FEATURE_TIER_ENV]
+  const buildTier = fromProcess || fromFile
+  return {
+  // Build-time product version. package.json is kept equal to pyproject.toml
+  // [project].version by scripts/lint-version-consistency.py — that toml is
+  // what the API reports (get_version, and the VERSION file generated from it).
+  // The container entrypoint writes the same value into
+  // window.__ENV__.VITE_APP_VERSION unless an explicit VITE_APP_VERSION is set,
+  // and that runtime value wins.
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
@@ -27,7 +37,7 @@ export default defineConfig({
   // meetings-capture-panel.tsx all mutate searchParams and leave pathname
   // alone), so relative asset URLs always resolve against the same directory.
   base: "./",
-  plugins: [react(), tailwindcss()],
+  plugins: [tierDocumentTitlePlugin(buildTier), react(), tailwindcss()],
   resolve: {
     alias: [
       { find: "@", replacement: path.resolve(__dirname, "./src") },
@@ -126,4 +136,5 @@ export default defineConfig({
       },
     },
   },
+  }
 })

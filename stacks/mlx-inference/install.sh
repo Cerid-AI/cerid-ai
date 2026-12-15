@@ -63,5 +63,19 @@ for f in serve.py nomic_bert.py check.py; do
 done
 mkdir -p "$home_dir/reference"
 install -m 0644 "$STACK"/reference/*.json "$home_dir/reference/"
+mkdir -p "$home_dir/telemetry_kit"
+for f in __init__.py estate_telemetry.py VENDOR.json; do
+  install -m 0644 "$STACK/telemetry_kit/$f" "$home_dir/telemetry_kit/$f"
+done
+
+# Beside serve.py. 40 hex chars of the checkout this copy was installed from.
+# A tree that is not a git checkout leaves the file unwritten — never a placeholder.
+source_sha="$(git -C "$STACK" rev-parse HEAD 2>/dev/null || true)"
+if [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+  printf '%s\n' "$source_sha" > "$home_dir/SOURCE_SHA"
+  chmod 0644 "$home_dir/SOURCE_SHA"
+else
+  echo "install.sh: not a git checkout; SOURCE_SHA not written" >&2
+fi
 
 exec "$venv/bin/python" "$STACK/install.py" "$@"

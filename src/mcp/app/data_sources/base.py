@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
 """Base class for external data sources."""
+
 from __future__ import annotations
 
 import asyncio
@@ -18,7 +19,13 @@ from config.constants import EXTERNAL_SOURCE_QUERY_TIMEOUT
 
 logger = logging.getLogger("ai-companion.data_sources")
 
-__all__ = ["DataSource", "DataSourceResult", "DataSourceRegistry", "result_guid"]
+__all__ = [
+    "DataSource",
+    "DataSourceResult",
+    "DataSourceRegistry",
+    "result_guid",
+    "source_availability",
+]
 
 
 def result_guid(source_name: str, url: str, title: str, content: str) -> str:
@@ -52,7 +59,14 @@ class DataSourceResult:
         self.guid = guid or result_guid(source_name, source_url, title, content)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"title": self.title, "content": self.content, "source_url": self.source_url, "source_name": self.source_name, "confidence": self.confidence, "guid": self.guid}
+        return {
+            "title": self.title,
+            "content": self.content,
+            "source_url": self.source_url,
+            "source_name": self.source_name,
+            "confidence": self.confidence,
+            "guid": self.guid,
+        }
 
 
 class DataSource(ABC):
@@ -69,6 +83,12 @@ class DataSource(ABC):
     # this source has no MCP-connector backing, so query_all's breaker check
     # never applies to it.
     mcp_connector_name: str = ""
+    # Category names a caller may pass as ``domain`` to select this source
+    # even when ``is_relevant`` is false. The source's own ``name`` counts
+    # too (see ``explicitly_scoped``). Empty means a KB domain does not
+    # override relevance. Membership in ``domains`` is not this set:
+    # ``domains`` only decides eligibility inside ``get_enabled_sources``.
+    explicit_scopes: frozenset[str] = frozenset()
 
     @abstractmethod
     async def query(self, query: str, **kwargs) -> list[DataSourceResult]:
@@ -90,6 +110,17 @@ class DataSource(ABC):
         """
         return True
 
+    def explicitly_scoped(self, domain: str | None) -> bool:
+        """True when ``domain`` names this source or one of its categories.
+
+        ``query_all`` then queries the source even if ``is_relevant`` is
+        false. A KB domain such as ``general`` or ``finance`` is not a
+        selection: it only narrows ``get_enabled_sources``.
+        """
+        if not domain:
+            return False
+        return domain == self.name or domain in self.explicit_scopes
+
     def score_confidence(self, raw_query: str, result: "DataSourceResult") -> float:
         """Adjust result confidence based on query-source fit.
 
@@ -104,10 +135,29 @@ class DataSource(ABC):
         if not self.requires_api_key:
             return True
         import os
+
         return bool(os.getenv(self.api_key_env_var))
 
 
 _FAILED = -1  # outcome marker: the call raised
+
+
+def source_availability(source: DataSource, *, configured: bool | None = None) -> dict[str, str | None]:
+    """Whether a registered source can be queried right now.
+
+    ``available`` only when it is enabled and configured. An enabled source
+    that has no provider is ``unavailable`` with reason ``not configured``:
+    the operator left it on, but it cannot run and must not be counted as
+    active. A configured source the operator turned off is ``unavailable``
+    with reason ``disabled``.
+    """
+    if configured is None:
+        configured = source.is_configured()
+    if source.enabled and configured:
+        return {"status": "available", "reason": None}
+    if not configured:
+        return {"status": "unavailable", "reason": "not configured"}
+    return {"status": "unavailable", "reason": "disabled"}
 
 
 def _failure_label(exc: BaseException) -> str:
@@ -169,8 +219,7 @@ class DataSourceRegistry:
             "failed_calls": failed,
             "last_error": self._last_error.get(name) if failed else None,
             "last_results_at": (
-                datetime.fromtimestamp(max(answered), tz=timezone.utc).isoformat()
-                if answered else None
+                datetime.fromtimestamp(max(answered), tz=timezone.utc).isoformat() if answered else None
             ),
         }
 
@@ -194,10 +243,14 @@ class DataSourceRegistry:
 
         if cloud_egress_refused():
             return []
+        # ``domain`` is None or "" when the caller did not scope the query.
+        # A source's domains list must not exclude it in that case; query_all
+        # then asks is_relevant. A set domain keeps this gate (an empty
+        # domains list still means every domain).
         return [
-            s for s in self._sources.values()
-            if s.enabled and s.is_configured()
-            and (not domain or not s.domains or domain in s.domains)
+            s
+            for s in self._sources.values()
+            if s.enabled and s.is_configured() and (not domain or not s.domains or domain in s.domains)
         ]
 
     def has_enabled_sources(self) -> bool:
@@ -222,9 +275,19 @@ class DataSourceRegistry:
         ``adapt_query()`` produces a source-optimised query string and
         ``is_relevant()`` can skip irrelevant sources entirely.  If omitted,
         ``query`` is passed through unchanged (backward-compatible).
+
+        ``domain`` equal to a source name, or listed in that source's
+        ``explicit_scopes``, selects the source even when the text is not
+        relevant. Other domain values stay a KB-domain filter.
         """
         from core.mcp_clients.client_pool import get_pool
         from core.utils.circuit_breaker import CircuitOpenError, get_breaker
+
+        # Enabled but missing a provider: one line per query, source names
+        # only. The query text and any API key stay out of the log.
+        unavailable = sorted(s.name for s in self._sources.values() if s.enabled and not s.is_configured())
+        if unavailable:
+            logger.info("query_all: unavailable sources: %s", unavailable)
 
         sources = self.get_enabled_sources(domain)
         if not sources:
@@ -241,14 +304,21 @@ class DataSourceRegistry:
         # Always call is_relevant — it receives both raw_query and keywords
         # so sources like Wolfram can check the raw query for math intent
         # even when keyword extraction produced an empty list.
+        # An explicit scope (the source name, or a category it claims) wins
+        # over that heuristic: the caller asked for the source.
         _rq = raw_query or query
         _kw = keywords or []
-        relevant = [s for s in sources if s.is_relevant(_rq, _kw)]
+        relevant = [
+            s for s in sources
+            if s.explicitly_scoped(domain) or s.is_relevant(_rq, _kw)
+        ]
         skipped = len(sources) - len(relevant)
         if skipped:
             logger.info(
                 "query_all: %d/%d sources skipped by is_relevant (domain=%s)",
-                skipped, len(sources), domain,
+                skipped,
+                len(sources),
+                domain,
             )
         sources = relevant
         if not sources:
@@ -261,10 +331,7 @@ class DataSourceRegistry:
         # google_calendar sat OPEN for days, 160 failed calls/day x 3
         # warnings each). Counts as "returned 0 results", same as today.
         pool = get_pool()
-        breaker_open = [
-            s for s in sources
-            if s.mcp_connector_name and pool.is_open(s.mcp_connector_name)
-        ]
+        breaker_open = [s for s in sources if s.mcp_connector_name and pool.is_open(s.mcp_connector_name)]
         if breaker_open:
             sources = [s for s in sources if s not in breaker_open]
         if not sources:
@@ -272,7 +339,9 @@ class DataSourceRegistry:
 
         logger.info(
             "query_all: querying %d sources for domain=%s: %s",
-            len(sources), domain, [s.name for s in sources],
+            len(sources),
+            domain,
+            [s.name for s in sources],
         )
 
         async def _guarded_query(source: DataSource) -> list[DataSourceResult]:
@@ -305,8 +374,10 @@ class DataSourceRegistry:
         weights: dict[str, float] = {}
         try:
             from utils.rag_weights import is_active as _smart_rag_active
+
             if _smart_rag_active():
                 from utils.rag_weights import get_weights as _get_weights
+
                 weights = _get_weights()
         except ImportError:
             pass
@@ -332,14 +403,30 @@ class DataSourceRegistry:
         return merged
 
     def list_sources(self) -> list[dict]:
-        """List all registered sources with their status."""
-        return [
-            {"name": s.name, "description": s.description, "enabled": s.enabled,
-             "configured": s.is_configured(), "requires_api_key": s.requires_api_key,
-             "api_key_env_var": s.api_key_env_var, "domains": s.domains,
-             "health": self.source_health(s.name)}
-            for s in self._sources.values()
-        ]
+        """List all registered sources with their status.
+
+        ``enabled`` and ``configured`` stay as separate booleans.
+        ``availability`` is the value a client should count: ``available``
+        only when the source can run, ``unavailable`` with reason
+        ``not configured`` when it is on but has no provider.
+        """
+        listed = []
+        for source in self._sources.values():
+            configured = source.is_configured()
+            listed.append(
+                {
+                    "name": source.name,
+                    "description": source.description,
+                    "enabled": source.enabled,
+                    "configured": configured,
+                    "requires_api_key": source.requires_api_key,
+                    "api_key_env_var": source.api_key_env_var,
+                    "domains": source.domains,
+                    "availability": source_availability(source, configured=configured),
+                    "health": self.source_health(source.name),
+                }
+            )
+        return listed
 
 
 # Module-level singleton

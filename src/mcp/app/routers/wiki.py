@@ -212,6 +212,8 @@ async def get_entity_backlinks(
         raise HTTPException(
             status_code=500, detail="Failed to retrieve backlinks"
         ) from exc
+    if rows is None:
+        raise HTTPException(status_code=404, detail=f"Entity {slug!r} not found")
 
     items = [
         BacklinkItem(

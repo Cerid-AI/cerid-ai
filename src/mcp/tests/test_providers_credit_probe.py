@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+# The credits probe ignores a key shorter than the shared minimum.
+_USABLE_OPENROUTER_KEY = "sk-or-v1-" + ("a" * 48)  # pragma: allowlist secret
+
 
 @pytest.fixture(autouse=True)
 def _reset_shared_client():
@@ -30,7 +33,7 @@ async def test_credit_probe_reuses_single_client_across_calls(monkeypatch):
     """Three sequential probe calls must share ONE httpx.AsyncClient instance."""
     from app.routers import providers as providers_mod
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", _USABLE_OPENROUTER_KEY)
 
     created_clients: list[MagicMock] = []
 
@@ -112,7 +115,7 @@ async def test_status_set_when_auth_key_fails_but_credits_ok(monkeypatch):
     """
     from app.routers import providers as providers_mod
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", _USABLE_OPENROUTER_KEY)
 
     def _fake_client_factory(**kwargs):
         client = MagicMock()
@@ -147,7 +150,7 @@ async def test_status_exhausted_when_balance_zero_and_auth_key_fails(monkeypatch
     """Zero balance + /auth/key failure must still report 'exhausted'."""
     from app.routers import providers as providers_mod
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", _USABLE_OPENROUTER_KEY)
 
     def _fake_client_factory(**kwargs):
         client = MagicMock()
@@ -181,7 +184,7 @@ async def test_credits_cache_expires_after_ttl(monkeypatch):
     """UX-10: within the TTL the cached result is served; past it, refetch."""
     from app.routers import providers as providers_mod
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", _USABLE_OPENROUTER_KEY)
 
     fake_now = [1000.0]
     monkeypatch.setattr(providers_mod.time, "monotonic", lambda: fake_now[0])
@@ -219,7 +222,7 @@ async def test_missing_key_is_never_cached(monkeypatch):
     result = await providers_mod.get_provider_credits()
     assert result["configured"] is False
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-123")
+    monkeypatch.setenv("OPENROUTER_API_KEY", _USABLE_OPENROUTER_KEY)
 
     def _fake_client_factory(**kwargs):
         client = MagicMock()

@@ -61,7 +61,7 @@ class MergeTagsRequest(BaseModel):
 
 @router.get("/taxonomy")  # response-model-allowed: dynamic response (shape varies)
 async def get_taxonomy_endpoint():
-    """Return the full taxonomy tree (domains, sub-categories, tags)."""
+    """Return the owner taxonomy tree (domains, sub-categories, tags)."""
     try:
         driver = get_neo4j()
         return graph.get_taxonomy(driver)

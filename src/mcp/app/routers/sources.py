@@ -788,7 +788,9 @@ async def update_source_policy(source_id: str, body: PolicyPatch):
 @router.delete("/{source_id}", status_code=204)
 async def delete_source(source_id: str, cascade: bool = False):
     """Remove a Source node. ``?cascade=true`` also drops FROM_SOURCE
-    edges; artifact nodes themselves survive."""
+    edges; artifact nodes themselves survive. Also deletes
+    ``cerid:webhook_inbox:{id}`` so a queued payload cannot be ingested
+    after the source is gone. That Redis delete is best-effort."""
     if source_id.startswith("folder:"):
         delete_folder_source(get_redis(), source_id)
         return None
@@ -812,4 +814,13 @@ async def delete_source(source_id: str, cascade: bool = False):
         log_swallowed_error("sources.delete_source.clear_cursor", exc)
 
     srcdb.delete_source(get_neo4j(), source_id, cascade=cascade)
+    # Queued webhook payloads are keyed by this id. Drop them with the
+    # source. Redis being down must not fail the delete — the drain also
+    # discards an inbox whose Source node is already gone.
+    try:
+        rc = get_redis()
+        if rc is not None:
+            rc.delete(f"cerid:webhook_inbox:{source_id}")
+    except Exception as exc:  # noqa: BLE001 — best-effort; the node is already gone
+        log_swallowed_error("sources.delete_source.webhook_inbox", exc)
     return None

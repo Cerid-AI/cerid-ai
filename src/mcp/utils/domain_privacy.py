@@ -3,21 +3,11 @@
 
 """Domain-level retrieval privacy filter.
 
-Some ingest domains carry data that must NOT surface in chat answers
-unless the user has explicitly opted in via the dedicated
-``SENSITIVE_DOMAIN_RETRIEVAL_ENABLED`` toggle:
-
-    "messages" / "imessage"  →  surfaced only when the opt-in is on
-
-This opt-in is a standalone, orthogonal setting — it is INDEPENDENT of the
-private-mode isolation level (see app/services/private_mode.py). The
-isolation ladder controls how much of a session is persisted/exposed;
-raising it must never be the mechanism that reveals sensitive data. The
-opt-in defaults OFF, matching today's default-hidden behavior.
-
-The contract documented in docs/PRO_MESSAGES.md states the iMessage
-connector ingests opt-in conversations BUT retrieval will not surface
-their content unless ``SENSITIVE_DOMAIN_RETRIEVAL_ENABLED`` is also on.
+Content decides, never source (``~/dotfiles/docs/estate-classification.md``):
+mail, messages and every other purpose domain are ordinary, because their
+key-PII and secret spans are masked when they are written. The one domain
+lock left is ``key_pii``, read only under a consumer's own
+``key_pii_domains`` grant.
 
 This module is the single source of truth for the filter's *definition*;
 ``core.agents.query_agent.multi_domain_query`` is the single site that
@@ -29,64 +19,47 @@ by forgetting to call ``visible_domains()`` itself.
 from __future__ import annotations
 
 import logging
+import re
 
 logger = logging.getLogger("ai-companion.domain_privacy")
 
 
-# Domains hidden from retrieval unless the caller opts in via
-# sensitive_domains_opted_in(). Operators can extend the set via the config
-# layer; the defaults below match the documented contracts.
-SENSITIVE_DOMAINS: frozenset[str] = frozenset({"messages", "imessage"})
+# Read only by a consumer whose registry entry sets ``key_pii_domains``. The
+# GUI, a request with no client id, and every other unrestricted caller may
+# still write here (ruling 2026-12-05); this gate is on reads alone.
+KEY_PII_DOMAINS: frozenset[str] = frozenset({"key_pii"})
 
 
-def visible_domains(
-    requested: list[str] | None,
-    *,
-    include_sensitive: bool,
-) -> list[str] | None:
-    """Filter `requested` to the subset visible given `include_sensitive`.
+def visible_domains(requested: list[str] | None) -> list[str] | None:
+    """``requested`` without the domains locked to this caller.
 
-    - `requested=None` means "no explicit narrowing" — we return None
-      so the caller continues to scan all configured domains.  Callers
-      that want the privacy filter applied to the all-domains case
-      must pass the full domain list explicitly.
-    - Returns a new list (never mutates the input).
-    - When the filter removes domains, logs a single INFO line so
-      operators can correlate "missing iMessage results" with the
-      opt-in state.
+    ``None`` means "no explicit narrowing" and stays None. Returns a new list.
     """
     if requested is None:
         return None
-    filtered = [d for d in requested if _domain_visible(d, include_sensitive)]
+    filtered = [d for d in requested if is_domain_visible(d)]
     dropped = set(requested) - set(filtered)
     if dropped:
-        logger.info(
-            "domain_privacy: hid %d domain(s) (sensitive_domain_retrieval_enabled=%s): %s",
-            len(dropped), include_sensitive, sorted(dropped),
-        )
+        logger.info("domain_privacy: hid %d read-locked domain(s): %s", len(dropped), sorted(dropped))
     return filtered
 
 
-def _domain_visible(domain: str, include_sensitive: bool) -> bool:
-    if domain not in SENSITIVE_DOMAINS:
-        return True  # not privacy-gated
-    return include_sensitive
-
-
-def is_domain_visible(domain: str, *, include_sensitive: bool) -> bool:
-    """Single-domain variant for callers that don't have a list."""
-    return _domain_visible(domain, include_sensitive)
+def is_domain_visible(domain: str) -> bool:
+    return domain_slug(domain) not in KEY_PII_DOMAINS or key_pii_opted_in()
 
 
 def operational_domains() -> frozenset[str]:
     """Domains a registered consumer owns that the code's taxonomy does not define.
 
     An orchestrator's or a product's corpus (``anneal_*``, ``boardroom_*``,
-    ``trading``) is kept out of the taxonomy so the owner's retrieval never
-    reaches it. Each one still gets a ``:Domain`` node on first ingest, and boot
-    rehydration merges every such node into ``config.DOMAINS`` — which the admin,
-    sync and export paths need. Retrieval must therefore not read "all domains"
-    from ``config.DOMAINS``; it reads ``owner_domains()``.
+    ``trading``, ``key_pii``) is kept out of the taxonomy so the owner's
+    retrieval never reaches it. A write-only grant is ownership too: the name
+    is not on ``allowed_domains``. Builtin names in that grant stay owner
+    domains, because this set subtracts ``BUILTIN_DOMAINS``. Each operational
+    domain still gets a ``:Domain`` node on first ingest, and boot rehydration
+    merges every such node into ``config.DOMAINS`` — which the admin, sync and
+    export paths need. Retrieval must therefore not read "all domains" from
+    ``config.DOMAINS``; it reads ``owner_domains()``.
     """
     import config.settings
     import config.taxonomy
@@ -94,6 +67,7 @@ def operational_domains() -> frozenset[str]:
     owned: set[str] = set()
     for consumer in config.settings.CONSUMER_REGISTRY.values():
         owned.update(consumer.get("allowed_domains") or ())
+        owned.update(consumer.get("write_only_domains") or ())
     return frozenset(owned - config.taxonomy.BUILTIN_DOMAINS)
 
 
@@ -106,13 +80,42 @@ def owner_domains() -> list[str]:
     return [d for d in config.DOMAINS if d not in hidden]
 
 
-def sensitive_domains_opted_in() -> bool:
-    """Read the dedicated sensitive-domain-retrieval opt-in from config.
+def key_pii_opted_in(client_id: str | None = None) -> bool:
+    """Whether this caller may read ``KEY_PII_DOMAINS``.
 
-    This is the sole visibility source for SENSITIVE_DOMAINS — replaces the
-    former private-mode-level coupling. Defaults False (hidden) unless the
-    operator has explicitly set SENSITIVE_DOMAIN_RETRIEVAL_ENABLED.
+    Only the caller's own ``key_pii_domains`` grant opens them; no process
+    flag does. ``client_id`` defaults to the request's client id.
     """
     import config.settings
 
-    return config.settings.SENSITIVE_DOMAIN_RETRIEVAL_ENABLED
+    if client_id is None:
+        from core.utils.tracing import get_client_id
+
+        client_id = get_client_id()
+    entry = config.settings.CONSUMER_REGISTRY.get(client_id)
+    return isinstance(entry, dict) and bool(entry.get("key_pii_domains"))
+
+
+def locked_read_domains(client_id: str | None = None) -> frozenset[str]:
+    """The domains this caller may not read whatever its allow-list says, as slugs."""
+    return frozenset() if key_pii_opted_in(client_id) else KEY_PII_DOMAINS
+
+
+def domain_slug(domain: object) -> str:
+    """The form a lock compares on: ``config.collection_name`` lowers the name
+    and turns spaces into underscores, so "KEY PII" opens key_pii's collection.
+    Surrounding and other whitespace fold the same way, which only widens the lock."""
+    return re.sub(r"\s", "_", str(domain).strip()).lower()
+
+
+def is_read_locked(domain: object, client_id: str | None = None) -> bool:
+    locked = locked_read_domains(client_id)
+    return bool(locked) and domain_slug(domain) in locked
+
+
+def names_read_locked(domains: object, client_id: str | None = None) -> bool:
+    """Whether a caller-named domain list reaches a domain locked to this caller."""
+    if not domains or isinstance(domains, str):
+        return bool(domains) and is_read_locked(domains, client_id)
+    locked = locked_read_domains(client_id)
+    return bool(locked) and any(domain_slug(d) in locked for d in domains)  # type: ignore[attr-defined]

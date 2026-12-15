@@ -34,7 +34,13 @@ def emit_agent_event(
 
     Safe to call from both sync and async contexts -- uses the synchronous
     Redis singleton from ``deps.get_redis()``.
+
+    A closed ``metadata['suite']`` envelope is copied onto the suite spine.
+    The message is not. An event without that envelope changes nothing there.
     """
+    from utils.suite_spine import note_suite_metadata
+
+    note_suite_metadata(metadata)
     try:
         from deps import get_redis
 

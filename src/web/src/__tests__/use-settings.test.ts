@@ -206,6 +206,9 @@ describe("useSettings", () => {
 
     it("server wins when server.updated_at is newer than localUpdatedAt", async () => {
       // Local wrote at t=1000, server wrote at t=2000 (a later machine's edit).
+      // The key has to be in the persisted user-state settings document.
+      // GET /settings alone is the effective config, defaults included, and a
+      // newer stamp does not adopt a key that was never saved.
       localStorage.setItem("cerid-feedback-loop", "false")
       localStorage.setItem("cerid-settings-updated-at", "1000")
       const serverIso = new Date(2000).toISOString()
@@ -213,7 +216,7 @@ describe("useSettings", () => {
       const fetchMock = routedFetch({
         "/settings/private-mode": { enabled: false, level: 0 },
         "/user-state": {
-          settings: { updated_at: serverIso },
+          settings: { updated_at: serverIso, enable_feedback_loop: true },
           preferences: {},
           conversation_ids: [],
         },
@@ -276,6 +279,106 @@ describe("useSettings", () => {
         const body = JSON.parse(firstInit.body as string)
         expect(body.enable_feedback_loop).toBe(true)
       })
+    })
+
+    it("a newer server stamp does not replace a local value with a default the server never saved", async () => {
+      // 2026-10-08 beta: a PATCH of only enable_feedback_loop bumped
+      // settings.updated_at, and hydrate then copied GET /settings'
+      // default rag_mode "smart" over the operator's local "always".
+      // The persisted document holds the one saved key; rag_mode is absent.
+      localStorage.setItem("cerid-rag-mode", "always")
+      localStorage.setItem("cerid-feedback-loop", "false")
+      localStorage.setItem("cerid-routing-mode", "auto")
+      localStorage.setItem("cerid-settings-updated-at", "1000")
+      const serverIso = new Date(5_000).toISOString()
+
+      const fetchMock = routedFetch({
+        "/settings/private-mode": { enabled: false, level: 0 },
+        "/user-state": {
+          settings: {
+            updated_at: serverIso,
+            machine_id: "beta-runner",
+            enable_feedback_loop: true,
+          },
+          // An older preferences document must not ride the settings stamp.
+          preferences: {
+            routing_mode: "manual",
+            updated_at: new Date(500).toISOString(),
+          },
+          conversation_ids: [],
+        },
+        "/settings": {
+          enable_feedback_loop: true,
+          rag_mode: "smart",
+          enable_model_router: true,
+        },
+      })
+      vi.stubGlobal("fetch", fetchMock)
+
+      const { result } = renderHook(() => useSettings())
+
+      await waitFor(() => {
+        expect(result.current.feedbackLoop).toBe(true)
+      })
+      expect(result.current.ragMode).toBe("always")
+      expect(localStorage.getItem("cerid-rag-mode")).toBe("always")
+      expect(localStorage.getItem("cerid-feedback-loop")).toBe("true")
+      expect(result.current.routingMode).toBe("auto")
+      expect(localStorage.getItem("cerid-routing-mode")).toBe("auto")
+      expect(localStorage.getItem("cerid-settings-updated-at")).toBe("5000")
+
+      const patchCalls = fetchMock.mock.calls.filter((call) => {
+        const [url, init] = call as unknown as [string, RequestInit | undefined]
+        return url.includes("/settings") && init?.method === "PATCH"
+      })
+      expect(patchCalls).toHaveLength(0)
+    })
+
+    it("a key persisted on the server still wins when that document is newer", async () => {
+      localStorage.setItem("cerid-rag-mode", "always")
+      localStorage.setItem("cerid-settings-updated-at", "1000")
+      const serverIso = new Date(5_000).toISOString()
+
+      vi.stubGlobal("fetch", routedFetch({
+        "/settings/private-mode": { enabled: false, level: 0 },
+        "/user-state": {
+          settings: { updated_at: serverIso, rag_mode: "off" },
+          preferences: {},
+          conversation_ids: [],
+        },
+        "/settings": { rag_mode: "off" },
+      }))
+
+      const { result } = renderHook(() => useSettings())
+
+      await waitFor(() => {
+        expect(result.current.ragMode).toBe("off")
+      })
+      expect(localStorage.getItem("cerid-rag-mode")).toBe("off")
+      expect(localStorage.getItem("cerid-settings-updated-at")).toBe("5000")
+    })
+
+    it("a newer preferences document still wins for a key it actually stored", async () => {
+      localStorage.setItem("cerid-routing-mode", "manual")
+      localStorage.setItem("cerid-settings-updated-at", "1000")
+      const prefsIso = new Date(5_000).toISOString()
+
+      vi.stubGlobal("fetch", routedFetch({
+        "/settings/private-mode": { enabled: false, level: 0 },
+        "/user-state": {
+          settings: { updated_at: new Date(1000).toISOString() },
+          preferences: { routing_mode: "auto", updated_at: prefsIso },
+          conversation_ids: [],
+        },
+        "/settings": { enable_model_router: false },
+      }))
+
+      const { result } = renderHook(() => useSettings())
+
+      await waitFor(() => {
+        expect(result.current.routingMode).toBe("auto")
+      })
+      expect(localStorage.getItem("cerid-routing-mode")).toBe("auto")
     })
   })
 })

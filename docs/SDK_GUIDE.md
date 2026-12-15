@@ -2,12 +2,15 @@
 
 Stable, versioned API for external consumers at `/sdk/v1/`. This contract
 survives internal refactoring of core paths. Current wire-protocol version:
-**1.5.0**. Client packages are `cerid-sdk`
+**1.6.0**. Client packages are `cerid-sdk`
 ([PyPI](https://pypi.org/project/cerid-sdk/)) and `@cerid-ai/sdk`
 ([npm](https://www.npmjs.com/package/@cerid-ai/sdk)), both **0.3.0** in this
 tree; the registries serve 0.2.2 until 0.3.0 is published, which is a separate
 step (`docs/SDK_PUBLISHING.md`). The SDK versions independently of the
-product. New in 1.5.0: `as_of` on query, search and memory recall, and history on
+product. New in 1.6.0: `POST /sdk/v1/artifacts/{id}/reference` sets
+`reference_state` to `gone` with `claim_id` and `cited_at`. The text stays
+until forget. The caller is `cerid-anneal`. The client libraries do not wrap
+it yet. New in 1.5.0: `as_of` on query, search and memory recall, and history on
 results (see "Versions and history" below). New in 1.4.0: forgetting with a
 confirmation step (see "Forget" below).
 New in 1.3.0: the hallucination `summary` carries an integer
@@ -37,9 +40,37 @@ limiting and domain scoping. Every request must include this header.
 **X-API-Key** (conditional): Required only when the server sets
 `CERID_API_KEY`. Pass via the `X-API-Key` header.
 
+**X-Client-Key** (opt-in): Required only when this consumer's
+`CONSUMER_REGISTRY` entry sets `sdk_credential_env` to the **name** of an
+environment variable. Send that variable's value in this header. The
+server compares it with `hmac.compare_digest`. Entries that omit the key
+keep working with `X-Client-ID` alone, so turning it on for one sibling
+does not disturb the others. There is no flag day.
+
+A missing header, a wrong value, or an unset or empty variable is **403**
+with `consumer_credential_required` or `consumer_credential_invalid`. It
+is never a 200. A valid `X-API-Key` does not satisfy the check.
+`X-Operator-Key` does not either: that header is the operator-record and
+LLM-passthrough credential, not the claim on the client id.
+
+A consumer opts in in this order. `gui` and `cerid-anneal` are registered
+in `config/settings.py`. trading-agent and household-helper follow the
+same steps on their own entries. No existing entry is required to opt in,
+so there is no flag day.
+
+1. Set the env var on the cerid-ai server and give the same value to the
+   caller. Do not commit the value.
+2. Teach the caller to send `X-Client-Key` on its `/sdk/v1` calls. Until
+   the entry names the variable, the header is ignored, so the caller
+   can ship first.
+3. Add `sdk_credential_env` to that consumer's entry and restart. From
+   then on, a caller that only presents `X-API-Key` and `X-Client-ID`
+   cannot claim that client id.
+
 ```
 X-Client-ID: my-app
 X-API-Key: sk-cerid-...
+X-Client-Key: <value of the env var named by sdk_credential_env>
 ```
 
 Sibling env names (do not put the server `CERID_API_KEY` in a product client):

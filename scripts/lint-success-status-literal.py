@@ -51,8 +51,12 @@ of the scheduler's ~30 jobs — they succeed or raise, nothing in between)
 are correctly out of scope.
 
 Grandfathered via ``scripts/success_status_literal_allowlist.txt``
-(path:line, one-line reason per entry referencing an audit finding id).
-Shrink-only — an entry for a line that's fixed or no longer a hit is
+(``path:function:anchor[#N]``, one-line reason per entry referencing an audit
+finding id). The anchor is the violating statement's or call's full source
+segment with whitespace runs collapsed to one space, so entries survive edits
+elsewhere in the file; a 2nd+ identical anchor in one function gets ``#2``,
+``#3``. Hits outside any function are not detected.
+Shrink-only — an entry for a site that's fixed or no longer a hit is
 "stale" and fails ``--check`` until the allowlist is re-synced.
 
 Usage:
@@ -86,9 +90,30 @@ class Violation(NamedTuple):
     lineno: int
     kind: str  # "literal-call" | "enum-assign" | "silent-swallow"
     detail: str
+    func: str = ""  # enclosing function name
+    anchor: str = ""  # violating statement/call source, whitespace-collapsed
+    occurrence: int = 1  # 1-based index among identical anchors in one function
 
     def key(self) -> str:
-        return f"{self.file}:{self.lineno}"
+        suffix = f"#{self.occurrence}" if self.occurrence > 1 else ""
+        return f"{self.file}:{self.func}:{self.anchor}{suffix}"
+
+
+def _anchor(source: str, node: ast.AST) -> str:
+    """The node's whole source segment, whitespace runs collapsed to one space."""
+    seg = ast.get_source_segment(source, node) or ""
+    return " ".join(seg.split())
+
+
+def _number_occurrences(violations: list[Violation]) -> list[Violation]:
+    """Give the 2nd+ identical (file, func, anchor) hit a ``#N`` ordinal, in line order."""
+    seen: dict[tuple[str, str, str], int] = {}
+    out: list[Violation] = []
+    for v in sorted(violations, key=lambda x: (x.file, x.lineno)):
+        ident = (v.file, v.func, v.anchor)
+        seen[ident] = seen.get(ident, 0) + 1
+        out.append(v._replace(occurrence=seen[ident]))
+    return out
 
 
 class _FuncScan:
@@ -290,12 +315,14 @@ def check_source(source: str, rel: str) -> list[Violation]:
                             rel, node.lineno, "literal-call",
                             f"'{fname}' reports success while a failure counter "
                             "(reported in the same message) goes unchecked",
+                            func.name, _anchor(source, node),
                         ))
                     elif scan.silent_swallow_before(node.lineno):
                         violations.append(Violation(
                             rel, node.lineno, "silent-swallow",
                             f"'{fname}' reports success after a loop-nested except "
                             "that swallows a failure with no counter at all",
+                            func.name, _anchor(source, node),
                         ))
 
         # --- Detector: success-enum assignment to a `.state` attribute ---
@@ -319,9 +346,10 @@ def check_source(source: str, rel: str) -> list[Violation]:
                         rel, node.lineno, "enum-assign",
                         f".{node.targets[0].attr} = {cls_name}.{node.value.attr} "
                         "with no reference to the run's own failure signal",
+                        func.name, _anchor(source, node),
                     ))
 
-    return violations
+    return _number_occurrences(violations)
 
 
 def iter_py_files(root: Path) -> list[Path]:
@@ -341,7 +369,11 @@ def collect_all() -> list[Violation]:
 
 
 def _load_allowlist() -> dict[str, str]:
-    """Return ``{"path:lineno": reason}``. Format: ``path:lineno  # reason``."""
+    """Return ``{key: reason}``. Format: ``path:function:anchor[#N]  # reason``.
+
+    The key is split from the reason on the first double-space ``#`` — the
+    anchor is whitespace-collapsed so it never holds two spaces, but it may
+    hold a bare ``#`` (a comment or string inside the source segment)."""
     allow: dict[str, str] = {}
     if not ALLOWLIST_PATH.exists():
         return allow
@@ -349,9 +381,9 @@ def _load_allowlist() -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if "#" not in line:
+        key, sep, reason = line.partition("  #")
+        if not sep:
             continue
-        key, _, reason = line.partition("#")
         allow[key.strip()] = reason.strip()
     return allow
 
@@ -363,9 +395,12 @@ def _write_allowlist(violations: list[Violation]) -> None:
         "# Enforced by scripts/lint-success-status-literal.py --check\n"
         "# (tasks/2026-08-11-consolidated-audit.md sec 3, gate 4).\n"
         "#\n"
-        "# Format: <path>:<lineno>  # <one-line reason citing an audit finding id>\n"
+        "# Format: <path>:<function>:<anchor>[#N]  # <one-line reason citing an audit finding id>\n"
+        "# anchor = the violating statement/call's full source with whitespace runs\n"
+        "# collapsed to one space; a 2nd+ identical anchor in one function gets #2, #3.\n"
+        "# Keys carry no line numbers, so edits above a site do not stale its entry.\n"
         "# Shrink-only — fixing a site removes its line; the gate fails on any\n"
-        "# stale entry (line no longer a hit) or any new, un-allowlisted hit.\n"
+        "# stale entry (no longer a hit) or any new, un-allowlisted hit.\n"
         "#\n"
         "# Regenerate (preserves reasons for still-live keys) with:\n"
         "#   python scripts/lint-success-status-literal.py --update\n\n"

@@ -10,5 +10,10 @@
 # actions/setup-python on a Linux runner, or by the python:3.12-slim image).
 set -euo pipefail
 
-pip install -r src/mcp/requirements.txt -r src/mcp/requirements-dev.txt
+# The image installs requirements.lock with --require-hashes. The ranges in
+# requirements.txt let this job resolve a newer sentry-sdk than the one the
+# call sites and the local venv are written against, so mypy fails here while
+# a local run stays green. mypy itself is in the dev lock, not the runtime lock.
+pip install --require-hashes -r src/mcp/requirements.lock
+pip install --require-hashes -r src/mcp/requirements-dev.lock
 cd src/mcp && python -m mypy . --config-file ../../pyproject.toml

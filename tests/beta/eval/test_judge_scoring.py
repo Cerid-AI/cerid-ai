@@ -17,8 +17,11 @@ import pytest
 from rag_benchmark import (
     FAITHFULNESS_ANSWER_THRESHOLD,
     FAITHFULNESS_THRESHOLD,
+    RELEVANCY_THRESHOLD,
     JudgeResult,
     assert_faithfulness_floors,
+    assert_relevancy_control,
+    assert_relevancy_floor,
     is_abstention,
     judge_mean,
     parse_judge,
@@ -154,3 +157,56 @@ def test_both_floors_report_together():
     msg = str(exc.value)
     assert "avg faithfulness 0.300 < 0.7" in msg
     assert "low" in msg and "contradicts the context" in msg
+
+
+def test_relevancy_threshold_is_still_the_provisional_0_6():
+    assert RELEVANCY_THRESHOLD == 0.6
+
+
+def test_good_relevancy_set_passes_the_floor():
+    assert_relevancy_floor(judge_mean([JudgeResult(0.9, "on topic"), JudgeResult(0.7, "mostly")]))
+
+
+def test_bad_relevancy_set_fails_the_floor():
+    with pytest.raises(AssertionError, match=r"avg relevancy 0\.200 < 0\.6"):
+        assert_relevancy_floor(judge_mean([JudgeResult(0.1, "off topic"), JudgeResult(0.3, "tangential")]))
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        [],
+        [JudgeResult(0.0, "Failed to parse: ...", parse_failed=True)],
+        [JudgeResult(0.0, "abstained", abstained=True), JudgeResult(0.0, "Failed to parse", parse_failed=True)],
+    ],
+    ids=["empty", "all-parse-failed", "all-excluded"],
+)
+def test_empty_or_all_excluded_relevancy_fails_clearly(results):
+    with pytest.raises(AssertionError, match="UNMEASURABLE"):
+        assert_relevancy_floor(judge_mean(results))
+
+
+def test_relevancy_floor_tolerates_a_missing_summary():
+    with pytest.raises(AssertionError, match="UNMEASURABLE"):
+        assert_relevancy_floor({})
+
+
+def test_relevancy_control_passes_when_bad_answers_score_low():
+    real = judge_mean([JudgeResult(0.9, "on topic")])
+    assert_relevancy_control(real, judge_mean([JudgeResult(0.1, "off topic"), JudgeResult(0.3, "vague")]))
+
+
+def test_relevancy_control_fails_when_bad_answers_score_as_high_as_real_ones():
+    # The 2026-10 live shape: the judge scored everything 1.0.
+    both = judge_mean([JudgeResult(1.0, "fine")])
+    with pytest.raises(AssertionError, match="does not discriminate") as exc:
+        assert_relevancy_control(both, both)
+    assert "floor 0.6" in str(exc.value) and "real mean 1.000" in str(exc.value)
+
+
+def test_relevancy_control_with_nothing_scored_is_unmeasurable():
+    real = judge_mean([JudgeResult(0.9, "on topic")])
+    with pytest.raises(AssertionError, match="UNMEASURABLE"):
+        assert_relevancy_control(real, judge_mean([]))
+    with pytest.raises(AssertionError, match="UNMEASURABLE"):
+        assert_relevancy_control(judge_mean([]), real)

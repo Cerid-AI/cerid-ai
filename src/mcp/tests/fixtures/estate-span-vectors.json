@@ -1,0 +1,238 @@
+{
+ "version": 3,
+ "registry_seed": [
+  {
+   "kind": "ssn",
+   "value": "123-45-6789"
+  },
+  {
+   "kind": "secret",
+   "value": "hunter22-very-long-secret"
+  },
+  {
+   "kind": "tax-id",
+   "value": "98-7654321"
+  },
+  {
+   "kind": "pin",
+   "value": "4827"
+  }
+ ],
+ "cases": [
+  {
+   "name": "registered ssn",
+   "text": "My SSN is 123-45-6789 for the form.",
+   "spans": [
+    {
+     "kind": "ssn",
+     "start": 10,
+     "end": 21,
+     "certainty": "definite"
+    }
+   ],
+   "source": "registry"
+  },
+  {
+   "name": "unregistered ssn shape is ordinary",
+   "text": "Some SSN 987-65-4320 that nobody registered.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "account numbers are ordinary, among unregistered routing",
+   "text": "routing 021000021 and account 555012340987",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "account numbers are ordinary, with spaces",
+   "text": "account 5550 1234 0987 on file",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "registered tax id",
+   "text": "EIN 98-7654321",
+   "spans": [
+    {
+     "kind": "tax-id",
+     "start": 4,
+     "end": 14,
+     "certainty": "definite"
+    }
+   ],
+   "source": "registry"
+  },
+  {
+   "name": "registered secret after password label",
+   "text": "password: hunter22-very-long-secret",
+   "spans": [
+    {
+     "kind": "secret",
+     "start": 10,
+     "end": 35,
+     "certainty": "definite"
+    }
+   ],
+   "source": "registry"
+  },
+  {
+   "name": "unregistered short password is ordinary",
+   "text": "password: hunter22",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "card by luhn",
+   "text": "Card 4111 1111 1111 1111 expires soon",
+   "spans": [
+    {
+     "kind": "card",
+     "start": 5,
+     "end": 24,
+     "certainty": "definite"
+    }
+   ],
+   "source": "backstop"
+  },
+  {
+   "name": "card ending is ordinary",
+   "text": "Paid with the card ending in 4412.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "dob is ordinary unless registered",
+   "text": "DOB: 1984-03-03",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "private key block",
+   "text": "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\ndone",
+   "spans": [
+    {
+     "kind": "secret",
+     "start": 5,
+     "end": 99,
+     "certainty": "definite"
+    }
+   ],
+   "source": "backstop"
+  },
+  {
+   "name": "github token",
+   "text": "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 leaked",
+   "spans": [
+    {
+     "kind": "secret",
+     "start": 6,
+     "end": 46,
+     "certainty": "definite"
+    }
+   ],
+   "source": "backstop"
+  },
+  {
+   "name": "anthropic key",
+   "text": "sk-ant-api03-abcdefghijklmnopqrstuvwx in a log",
+   "spans": [
+    {
+     "kind": "secret",
+     "start": 0,
+     "end": 37,
+     "certainty": "definite"
+    }
+   ],
+   "source": "backstop"
+  },
+  {
+   "name": "aws key",
+   "text": "AKIAABCDEFGHIJKLMNOP was rotated",
+   "spans": [
+    {
+     "kind": "secret",
+     "start": 0,
+     "end": 20,
+     "certainty": "definite"
+    }
+   ],
+   "source": "backstop"
+  },
+  {
+   "name": "street address is ordinary",
+   "text": "She lives at 12 Oak Street now.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "health words are ordinary",
+   "text": "Her diagnosis came back fine.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "phone and email are ordinary",
+   "text": "Call 555-123-4567 or mail pat@example.com",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "payee and amount are ordinary",
+   "text": "Paid Acme Plumbing $412.50 on 2026-11-03.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "dates are never accounts",
+   "text": "plan routing-core-followups-2026-10-17; VERIFIED LIVE 2026-10-10 on the account",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "stored token is not re-detected",
+   "text": "My SSN is [ssn ••••6789 s_0123456789abcdef].",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "prompt token is not re-detected",
+   "text": "Account [account ••••9012] is closed.",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "mail headers are ordinary",
+   "text": "From: Pat <pat@example.com>\nSubject: Re: dinner\n> see you at 7",
+   "spans": [],
+   "source": "none"
+  },
+  {
+   "name": "registered pin beside a PIN word",
+   "text": "Card PIN: 4827, keep it safe",
+   "spans": [
+    {
+     "kind": "pin",
+     "start": 10,
+     "end": 14,
+     "certainty": "definite"
+    }
+   ],
+   "source": "registry"
+  },
+  {
+   "name": "pin digits elsewhere are ordinary",
+   "text": "Invoice 4827 came to 4827 dollars in the year 4827.",
+   "spans": [],
+   "source": "none"
+  }
+ ],
+ "tokens": {
+  "ssn": "[ssn ••••6789]",
+  "card": "[card ••••1111]",
+  "tax-id": "[tax-id ••••4321]",
+  "pin": "[pin]",
+  "secret": "[secret]",
+  "note": "prompt tokens; card, ssn, tax-id and identity always keep the last four; pin and secret never do"
+ }
+}

@@ -21,8 +21,10 @@ __all__ = [
 # Registry and orchestration
 # Shared utilities
 from app.parsers._utils import _strip_html_tags, _strip_rtf  # noqa: F401
+from app.parsers.archives import parse_bin, parse_hqx, parse_zip  # noqa: F401
 from app.parsers.ebook import parse_epub, parse_rtf  # noqa: F401
 from app.parsers.email import parse_eml, parse_mbox  # noqa: F401
+from app.parsers.legacy import parse_doc, parse_ppt, parse_xls  # noqa: F401
 from app.parsers.office import parse_docx, parse_xlsx  # noqa: F401
 
 # Eagerly import all parser modules to trigger @register_parser decorators

@@ -99,6 +99,36 @@ describe("Header injection", () => {
     expect(init.method).toBe("POST");
   });
 
+  it("mints a request id and keeps the run id on this machine", async () => {
+    const healthy = () =>
+      jsonResponse({ status: "healthy", version: "1.1.0", services: {}, features: {} });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(healthy()));
+    const local = new CeridClient({
+      baseUrl: "http://127.0.0.1:8888",
+      clientId: "test",
+      runId: "run-1",
+      fetch: mockFetch,
+    });
+    await local.system.health();
+    await local.system.health();
+    const first = mockFetch.mock.calls[0][1].headers["X-Request-ID"];
+    const second = mockFetch.mock.calls[1][1].headers["X-Request-ID"];
+    expect(first).toBeTruthy();
+    expect(first).not.toBe(second);
+    expect(mockFetch.mock.calls[0][1].headers["X-Anneal-Run"]).toBe("run-1");
+
+    mockFetch.mockClear();
+    const remote = new CeridClient({
+      baseUrl: "https://example.com",
+      clientId: "test",
+      runId: "run-1",
+      fetch: mockFetch,
+    });
+    await remote.system.health();
+    expect(mockFetch.mock.calls[0][1].headers["X-Request-ID"]).toBeTruthy();
+    expect(mockFetch.mock.calls[0][1].headers["X-Anneal-Run"]).toBeUndefined();
+  });
+
   it("omits X-API-Key when apiKey is not provided", async () => {
     const mockFetch = vi.fn().mockResolvedValue(
       jsonResponse({ status: "healthy", version: "1.1.0", services: {}, features: {} }),

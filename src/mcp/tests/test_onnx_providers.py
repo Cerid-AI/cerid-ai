@@ -5,7 +5,7 @@
 
 from unittest.mock import patch
 
-from core.utils.onnx_providers import resolve_providers
+from core.utils.onnx_providers import resolve_providers, session_providers
 
 
 class TestResolveProvidersAuto:
@@ -102,3 +102,39 @@ class TestResolveProvidersOverride:
         ):
             result = resolve_providers("CUDAExecutionProvider")
         assert result == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+class TestSessionProviders:
+    """The InferenceSession form: CoreML gets a persistent compile cache."""
+
+    def test_coreml_gets_a_model_cache_directory(self, tmp_path):
+        cache = str(tmp_path / "coreml")
+        with patch(
+            "core.utils.onnx_providers.ort.get_available_providers",
+            return_value=["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        ):
+            result = session_providers("", coreml_cache_dir=cache)
+        assert result == [
+            ("CoreMLExecutionProvider", {"ModelCacheDirectory": cache}),
+            "CPUExecutionProvider",
+        ]
+        assert (tmp_path / "coreml").is_dir()
+
+    def test_other_providers_pass_through_and_no_cache_is_made(self, tmp_path):
+        cache = tmp_path / "coreml"
+        with patch(
+            "core.utils.onnx_providers.ort.get_available_providers",
+            return_value=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        ):
+            result = session_providers("", coreml_cache_dir=str(cache))
+        assert result == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        assert not cache.exists()
+
+    def test_the_override_still_orders_providers(self, tmp_path):
+        cache = str(tmp_path / "coreml")
+        with patch(
+            "core.utils.onnx_providers.ort.get_available_providers",
+            return_value=["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        ):
+            result = session_providers("CPUExecutionProvider", coreml_cache_dir=cache)
+        assert result == ["CPUExecutionProvider"]

@@ -453,10 +453,29 @@ class ConversationNodeAdapter:
         return PurgeResult(removed=int(rec["n"]) if rec else 0)
 
 
+class ProtectedSpanAdapter:
+    """Masked span values an artifact, memory or conversation held. A trashed owner keeps
+    them, so restore brings its text back whole; a purge drops the owner's
+    links and every span no live owner still holds."""
+
+    name, kinds = "protected_spans", frozenset({"artifact", "memory", "conversation"})
+
+    def hide(self, subject: Subject, forget_id: str) -> None:
+        return None
+
+    def restore(self, subject: Subject, forget_id: str) -> None:
+        return None
+
+    def purge(self, subject: Subject) -> PurgeResult:
+        from core.privacy.store import get_span_store
+        return PurgeResult(removed=get_span_store().forget_owner(subject.kind, subject.id))
+
+
 ADAPTERS: list[ForgetAdapter] = [
     ArtifactAdapter(),
     ChunkAdapter(),
     VerifiedMemoryAdapter(),
+    ProtectedSpanAdapter(),
     TranscriptsAdapter(),
     VerificationReportGraphAdapter(),
     RedisKeysAdapter(),

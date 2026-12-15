@@ -4,7 +4,8 @@
 """RAG Cycle C2.5 — parser improvement coverage.
 
 Sub-task 1: ``parse_mbox`` surfaces truncation as structured fields.
-Sub-task 2: ``parse_pptx`` extracts slide text; ``parse_ppt`` raises 422.
+Sub-task 2: ``parse_pptx`` extracts slide text. Legacy ``.ppt`` is read
+by ``app.parsers.legacy``.
 Sub-task 3: ``parse_msg`` is registered + dispatches; basic extraction.
 
 Heavy parsers are mocked when their backing library isn't on the host
@@ -20,10 +21,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
 
 from app.parsers.email import parse_mbox, parse_msg
-from app.parsers.office import parse_ppt, parse_pptx
+from app.parsers.legacy import parse_ppt
+from app.parsers.office import parse_pptx
 from app.parsers.registry import PARSER_REGISTRY, parse_file
 
 # ---------------------------------------------------------------------------
@@ -202,19 +203,8 @@ def test_parse_pptx_dispatches_through_registry(tmp_path, monkeypatch):
     assert result["slide_count"] == 2
 
 
-def test_parse_ppt_returns_422(tmp_path):
-    """Legacy .ppt — caller gets a 422 with conversion guidance, not a crash."""
-    path = tmp_path / "old.ppt"
-    path.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 64)  # CFB header stub
-
-    with pytest.raises(HTTPException) as exc:
-        parse_ppt(str(path))
-    assert exc.value.status_code == 422
-    assert "convert" in str(exc.value.detail).lower()
-
-
 def test_parse_ppt_registered():
-    assert ".ppt" in PARSER_REGISTRY
+    assert PARSER_REGISTRY[".ppt"] is parse_ppt
 
 
 # ---------------------------------------------------------------------------

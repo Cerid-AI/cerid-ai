@@ -5,7 +5,7 @@
 Covers:
 - A8 tie-break table-test: one case per rung
 - Orphan REMOVE (no MENTIONS path → fields absent)
-- Run-twice idempotency
+- Run-twice idempotency of the fold, and of the Neo4j writes
 - /graph/domains shape including derived_at null (pre-job)
 - Strata key extension shape
 - A4: subcategory signal measurement (share of non-default sub_category)
@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 # Pure fold tests (no I/O)
 # ---------------------------------------------------------------------------
 from app.processor.jobs.derive_domains import (
+    DeriveDomainsJob,
     _fold_distributions,
     _pick_primary_domain,
     _recency_decay,
@@ -650,3 +651,304 @@ class TestAggregateDomainSalience:
         from app.db.neo4j.taxonomy import _aggregate_domain_salience
 
         assert _aggregate_domain_salience([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Write-path idempotency (no Neo4j — in-memory store with null semantics)
+# ---------------------------------------------------------------------------
+
+# The five derived values. domains_updated_at is a stamp, not a compared value.
+_VALUE_PROPS = (
+    "primary_domain",
+    "domain_mix",
+    "domain_salience",
+    "top_tags",
+    "primary_subcategory",
+)
+
+
+def _neo4j_values_differ(stored: object, incoming: object) -> bool:
+    """The job's guard: coalesce(x <> y, (x IS NULL) <> (y IS NULL)).
+
+    In Neo4j, `x <> y` is null (and not true) when either side is null.
+    Null equals null. A missing property reads as null. Both non-null
+    values differ by ordinary inequality on the stored form — strings for
+    every property this job writes, including the JSON text of domain_mix,
+    domain_salience, and top_tags.
+    """
+    if stored is None or incoming is None:
+        return (stored is None) != (incoming is None)
+    return stored != incoming
+
+
+def _compact(cypher: str) -> str:
+    return " ".join(cypher.split())
+
+
+def _assert_update_cypher(cypher: str) -> None:
+    text = _compact(cypher)
+    for prop in _VALUE_PROPS:
+        needle = (
+            f"coalesce(e.{prop} <> r.{prop}, "
+            f"(e.{prop} IS NULL) <> (r.{prop} IS NULL))"
+        )
+        assert needle in text
+    assert "e.domains_updated_at <>" not in text
+    assert text.index("WHERE") < text.index("SET")
+    assert "RETURN count(e)" in text
+
+
+def _assert_orphan_cypher(cypher: str) -> None:
+    text = _compact(cypher)
+    for prop in _VALUE_PROPS:
+        assert f"e.{prop} IS NOT NULL" in text
+    assert "domains_updated_at IS NOT NULL" not in text
+    assert text.index("WHERE") < text.index("REMOVE")
+    assert "RETURN count(e)" in text
+
+
+class _CountResult:
+    """One aggregation row, the shape of `RETURN count(e) AS n`."""
+
+    def __init__(self, n: int) -> None:
+        self._record = {"n": n}
+
+    def single(self) -> dict[str, int]:
+        return self._record
+
+
+class _MemorySession:
+    """Session over an in-memory Entity store.
+
+    Not a Cypher engine. It records the query text, then applies the same
+    guard the query is asserted to carry, using Neo4j null semantics:
+
+    - Update (`UNWIND $rows`): MATCH by canonical_id. An unknown id is not
+      created. A matched entity is SET — all five values plus
+      domains_updated_at — only when `_neo4j_values_differ` is true for at
+      least one value. SET of null removes the property, as Neo4j does.
+    - Orphan remove (`UNWIND $ids`): MATCH by canonical_id. REMOVE the five
+      values and SET domains_updated_at only when at least one of the five
+      is present. A node that never had them, or already lost them, is
+      left untouched, including its timestamp.
+    - Both return `{"n": <rows the guard let through>}`, which is what
+      `count(e)` yields after a WHERE. Rows are applied in order.
+    """
+
+    def __init__(self, entities: dict[str, dict], queries: list[str]) -> None:
+        self._entities = entities
+        self._queries = queries
+
+    def __enter__(self) -> "_MemorySession":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def run(self, cypher: str, **params: object) -> _CountResult:
+        self._queries.append(cypher)
+        text = _compact(cypher)
+        if "REMOVE e.primary_domain" in text:
+            return _CountResult(self._remove_orphans(params))
+        if "SET e.primary_domain" in text:
+            return _CountResult(self._apply_updates(params))
+        raise AssertionError(f"unexpected write cypher: {text}")
+
+    def _apply_updates(self, params: dict) -> int:
+        written = 0
+        now = params["now"]
+        for row in params["rows"]:
+            entity = self._entities.get(row["cid"])
+            if entity is None:
+                continue
+            if not any(
+                _neo4j_values_differ(entity.get(prop), row.get(prop))
+                for prop in _VALUE_PROPS
+            ):
+                continue
+            for prop in _VALUE_PROPS:
+                value = row.get(prop)
+                if value is None:
+                    entity.pop(prop, None)
+                else:
+                    entity[prop] = value
+            entity["domains_updated_at"] = now
+            written += 1
+        return written
+
+    def _remove_orphans(self, params: dict) -> int:
+        removed = 0
+        now = params["now"]
+        for cid in params["ids"]:
+            entity = self._entities.get(cid)
+            if entity is None:
+                continue
+            if not any(entity.get(prop) is not None for prop in _VALUE_PROPS):
+                continue
+            for prop in _VALUE_PROPS:
+                entity.pop(prop, None)
+            entity["domains_updated_at"] = now
+            removed += 1
+        return removed
+
+
+class _MemoryDriver:
+    def __init__(self, entities: dict[str, dict] | None = None) -> None:
+        self.entities = entities if entities is not None else {}
+        self.queries: list[str] = []
+
+    def session(self) -> _MemorySession:
+        return _MemorySession(self.entities, self.queries)
+
+
+def _stored_entity(cid: str = "e1", **overrides: object) -> dict:
+    entity = {
+        "canonical_id": cid,
+        "primary_domain": "research",
+        "domain_mix": '{"research": 2}',
+        "domain_salience": '{"research": 1.5}',
+        "top_tags": '["papers"]',
+        "primary_subcategory": "papers",
+        "domains_updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    entity.update(overrides)
+    return entity
+
+
+def _update_row(cid: str = "e1", **overrides: object) -> dict:
+    row = {
+        "cid": cid,
+        "primary_domain": "research",
+        "domain_mix": '{"research": 2}',
+        "domain_salience": '{"research": 1.5}',
+        "top_tags": '["papers"]',
+        "primary_subcategory": "papers",
+    }
+    row.update(overrides)
+    return row
+
+
+class TestWriteIdempotency:
+    """`_write_updates` / `_write_orphan_removes` against the in-memory store."""
+
+    def test_second_run_over_unchanged_data_writes_zero(self):
+        entity = _stored_entity()
+        driver = _MemoryDriver({"e1": entity})
+        job = DeriveDomainsJob(tenant_id="test")
+        row = _update_row()
+
+        first = job._write_updates(driver, [row])
+        stamped = entity["domains_updated_at"]
+        second = job._write_updates(driver, [row])
+
+        assert first == 0
+        assert second == 0
+        assert entity["domains_updated_at"] == stamped == "2026-01-01T00:00:00+00:00"
+        assert entity["domain_mix"] == '{"research": 2}'
+        assert len(driver.queries) == 2
+        for cypher in driver.queries:
+            _assert_update_cypher(cypher)
+
+    def test_changed_value_is_written_exactly_once(self):
+        """A JSON-string domain_mix change is one write; the next run is zero.
+
+        An unchanged sibling and an unknown canonical_id are not written.
+        domain_mix is compared as the stored JSON string, not as a map.
+        """
+        changed = _stored_entity("e_changed", domain_mix='{"coding": 1}')
+        same = _stored_entity("e_same")
+        same_stamp = same["domains_updated_at"]
+        driver = _MemoryDriver({"e_changed": changed, "e_same": same})
+        job = DeriveDomainsJob(tenant_id="test")
+        rows = [
+            _update_row("e_changed", domain_mix='{"research": 2}'),
+            _update_row("e_same"),
+            _update_row("e_missing"),
+        ]
+
+        written = job._write_updates(driver, rows)
+        stamp = changed["domains_updated_at"]
+        again = job._write_updates(driver, rows)
+
+        assert written == 1
+        assert again == 0
+        assert changed["domain_mix"] == '{"research": 2}'
+        assert stamp != "2026-01-01T00:00:00+00:00"
+        assert changed["domains_updated_at"] == stamp
+        assert same["domains_updated_at"] == same_stamp
+        assert same["domain_mix"] == '{"research": 2}'
+        assert "e_missing" not in driver.entities
+        for cypher in driver.queries:
+            _assert_update_cypher(cypher)
+
+    def test_null_to_non_null_and_non_null_to_null_each_written_once(self):
+        """primary_subcategory is the value the fold stores as null."""
+        entity = _stored_entity("e1")
+        entity.pop("primary_subcategory")
+        driver = _MemoryDriver({"e1": entity})
+        job = DeriveDomainsJob(tenant_id="test")
+        to_value = _update_row(primary_subcategory="papers")
+        to_null = _update_row(primary_subcategory=None)
+
+        assert job._write_updates(driver, [to_value]) == 1
+        assert entity["primary_subcategory"] == "papers"
+        value_stamp = entity["domains_updated_at"]
+        assert job._write_updates(driver, [to_value]) == 0
+        assert entity["domains_updated_at"] == value_stamp
+
+        assert job._write_updates(driver, [to_null]) == 1
+        assert "primary_subcategory" not in entity
+        null_stamp = entity["domains_updated_at"]
+        assert null_stamp != value_stamp
+        assert job._write_updates(driver, [to_null]) == 0
+        assert "primary_subcategory" not in entity
+        assert entity["domains_updated_at"] == null_stamp
+        assert entity["primary_domain"] == "research"
+        for cypher in driver.queries:
+            _assert_update_cypher(cypher)
+
+    def test_orphan_removed_exactly_once_second_pass_removes_zero(self):
+        orphan = _stored_entity("e_orphan")
+        orphan.pop("primary_subcategory")
+        clean = {"canonical_id": "e_clean", "name": "already clear"}
+        missing_before = dict(clean)
+        driver = _MemoryDriver({"e_orphan": orphan, "e_clean": clean})
+        job = DeriveDomainsJob(tenant_id="test")
+
+        removed = job._write_orphan_removes(driver, ["e_orphan", "e_clean", "e_missing"])
+        stamp = orphan["domains_updated_at"]
+        again = job._write_orphan_removes(driver, ["e_orphan", "e_clean", "e_missing"])
+
+        assert removed == 1
+        assert again == 0
+        for prop in _VALUE_PROPS:
+            assert prop not in orphan
+        assert stamp != "2026-01-01T00:00:00+00:00"
+        assert orphan["domains_updated_at"] == stamp
+        assert clean == missing_before
+        assert "e_missing" not in driver.entities
+        assert len(driver.queries) == 2
+        for cypher in driver.queries:
+            _assert_orphan_cypher(cypher)
+
+    def test_returned_counts_accumulate_across_batches(self, monkeypatch):
+        monkeypatch.setattr(
+            "app.processor.jobs.derive_domains._WRITE_BATCH",
+            1,
+        )
+        first = _stored_entity("e1", primary_domain="coding")
+        second = _stored_entity("e2", primary_domain="finance")
+        driver = _MemoryDriver({"e1": first, "e2": second})
+        job = DeriveDomainsJob(tenant_id="test")
+
+        written = job._write_updates(
+            driver,
+            [_update_row("e1"), _update_row("e2")],
+        )
+
+        assert written == 2
+        assert first["primary_domain"] == "research"
+        assert second["primary_domain"] == "research"
+        assert len(driver.queries) == 2
+        for cypher in driver.queries:
+            _assert_update_cypher(cypher)

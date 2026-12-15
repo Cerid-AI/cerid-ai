@@ -144,6 +144,28 @@ describe("StatusBar", () => {
     expect(await screen.findByText("$39.84")).toBeInTheDocument()
     expect(screen.queryByText("Credits exhausted")).not.toBeInTheDocument()
   })
+
+  it("shows Invalid API key as an error when provider credits status is invalid_key", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const body = url.includes("/credits") || url.includes("provider")
+          ? {
+              configured: true,
+              provider: "openrouter",
+              status: "invalid_key",
+              warning: "OpenRouter rejected the API key",
+            }
+          : mockHealthy
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) })
+      }),
+    )
+    render(<StatusBar />, { wrapper })
+    const label = await screen.findByText("Invalid API key")
+    expect(label).toHaveClass("text-red-600")
+    expect(label).not.toHaveClass("text-muted-foreground")
+    expect(screen.queryByText("Credits exhausted")).not.toBeInTheDocument()
+  })
 })
 
 
@@ -281,14 +303,14 @@ describe("StatusBar — web port sign-in", () => {
     )
   }
 
-  it("says the port is open to local processes when no password is set", async () => {
+  it("says the port holds a local session when no password is set", async () => {
     stubHealthy()
-    await proxySays("open")
+    await proxySays("local-session")
     render(<StatusBar />, { wrapper })
 
-    const notice = await screen.findByText("Port open: no sign-in")
+    const notice = await screen.findByText("Local session: no sign-in password")
     await userEvent.hover(notice)
-    const tips = await screen.findAllByText(/any process on this machine can use the API/i)
+    const tips = await screen.findAllByText(/only a browser on this machine can use this port/i)
     expect(tips.length).toBeGreaterThan(0)
   })
 
@@ -298,6 +320,6 @@ describe("StatusBar — web port sign-in", () => {
     render(<StatusBar />, { wrapper })
 
     await screen.findByText("All services connected")
-    expect(screen.queryByText("Port open: no sign-in")).not.toBeInTheDocument()
+    expect(screen.queryByText("Local session: no sign-in password")).not.toBeInTheDocument()
   })
 })

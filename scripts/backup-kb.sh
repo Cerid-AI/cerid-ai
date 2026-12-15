@@ -6,7 +6,9 @@
 set -euo pipefail
 
 CERID_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-INFRA_DATA="$CERID_ROOT/stacks/infrastructure/data"
+# shellcheck source=lib/data-root.sh
+source "$CERID_ROOT/scripts/lib/data-root.sh"
+INFRA_DATA="$(cerid_data_root "$CERID_ROOT" "$CERID_ROOT/.env")"
 BACKUP_BASE="${1:-$CERID_ROOT/backups}"
 TIMESTAMP="$(date +%Y-%m-%d_%H-%M-%S)"
 BACKUP_DIR="$BACKUP_BASE/$TIMESTAMP"

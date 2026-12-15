@@ -30,6 +30,8 @@ import { useKBInjection } from "@/contexts/kb-injection-context"
 import { MODELS } from "@/lib/types"
 import { fetchVerificationReports } from "@/lib/api"
 import { logSwallowedError } from "@/lib/log-swallowed"
+import { describeCloudModel } from "@/lib/private-send-guard"
+import type { PrivateCloudGate } from "@/hooks/use-private-cloud-gate"
 import { countPositiveVerdicts, reportPositiveCounts } from "@/lib/verification-utils"
 import type { ChatMessage, HallucinationClaim, HallucinationReport, ModelOption } from "@/lib/types"
 import type { MessageVerificationStatus } from "@/components/chat/message-bubble"
@@ -50,6 +52,14 @@ interface UseVerificationOrchestratorOptions {
   hallucinationEnabled: boolean
   currentModel: ModelOption
   expertVerification?: boolean
+  /** Private Mode gate shared with the chat send. Absent, verification is not gated. */
+  cloudGate?: PrivateCloudGate
+}
+
+/** Who a skipped verification would have gone to. */
+export interface VerificationPrivateSkip {
+  provider: string
+  model: string
 }
 
 export interface UseVerificationOrchestratorReturn {
@@ -66,7 +76,7 @@ export interface UseVerificationOrchestratorReturn {
   verificationRecBanner: { model: ModelOption; reason: string } | null
   setVerificationRecBanner: (banner: { model: ModelOption; reason: string } | null) => void
   /** Re-trigger verification for the latest assistant message. */
-  handleVerifyMessage: () => void
+  handleVerifyMessage: () => void | Promise<void>
   /** Currently selected message ID for verification display (null = latest). */
   selectedVerificationMsgId: string | null
   setSelectedVerificationMsgId: (id: string | null) => void
@@ -78,6 +88,9 @@ export interface UseVerificationOrchestratorReturn {
   expertVerifiedClaims: Set<number>
   /** Callback to record an expert re-verification result for a claim. */
   handleClaimUpdate: (index: number, result: Partial<HallucinationClaim>) => void
+  /** Set when Private Mode kept automatic verification from calling a cloud
+   *  model the user has not accepted; the panel says so instead of staying silent. */
+  privateSkip: VerificationPrivateSkip | null
 }
 
 export function useVerificationOrchestrator({
@@ -87,6 +100,7 @@ export function useVerificationOrchestrator({
   hallucinationEnabled,
   currentModel,
   expertVerification,
+  cloudGate,
 }: UseVerificationOrchestratorOptions): UseVerificationOrchestratorReturn {
   const { markVerified, clearVerified } = useConversationsContext()
   const [savedReport, setSavedReport] = useState<HallucinationReport | null>(null)
@@ -221,11 +235,19 @@ export function useVerificationOrchestrator({
     return [...new Set([...injected, ...latestAnswerSourceIds])]
   }, [injectedContext, latestAnswerSourceIds])
 
+  // Private Mode: verification sends the answer to a cloud verifier with no
+  // user action to hang a notice on, so it waits until the answering model's
+  // provider has been accepted (in the chat send's notice) and says it skipped.
+  const gatedModelId = latestAssistantModel ?? currentModel.id
+  const privateBlocked = Boolean(cloudGate) && !cloudGate!.allows(gatedModelId)
+  const privateSkip: VerificationPrivateSkip | null =
+    privateBlocked && hallucinationEnabled && latestAssistantText ? describeCloudModel(gatedModelId) : null
+
   // Streaming verification hook
   const verification = useVerificationStream(
     latestAssistantText,
     activeId ?? null,
-    hallucinationEnabled,
+    hallucinationEnabled && !privateBlocked,
     streamTriggerKey + manualVerifyBump,
     latestAssistantModel,
     latestUserQuery,
@@ -410,7 +432,12 @@ export function useVerificationOrchestrator({
     return null
   }, [hallucinationEnabled, effectiveMsgId, halLoading, halReport, claimUpdates, expertVerifiedClaims, verification.creditError])
 
-  const handleVerifyMessage = useCallback(() => {
+  const handleVerifyMessage = useCallback(async () => {
+    // A manual re-verify is a user action, so Private Mode asks rather than skips.
+    if (cloudGate) {
+      const confirmed = await cloudGate.confirm(gatedModelId)
+      if (confirmed !== gatedModelId) return
+    }
     // Clear completed mark + module cache so re-verification can proceed
     if (activeId && lastAssistantMsgId) {
       clearVerified(activeId)
@@ -418,7 +445,7 @@ export function useVerificationOrchestrator({
     }
     setSelectedMsgId(null) // Reset to latest for re-verify
     setManualVerifyBump((prev) => prev + 1)
-  }, [activeId, lastAssistantMsgId, clearVerified])
+  }, [activeId, lastAssistantMsgId, clearVerified, cloudGate, gatedModelId])
 
   // All verification reports for badges on all messages.
   // Merges three sources: the server's stored reports, the module-level cache
@@ -462,5 +489,6 @@ export function useVerificationOrchestrator({
     claimUpdates,
     expertVerifiedClaims,
     handleClaimUpdate,
+    privateSkip,
   }
 }

@@ -107,15 +107,15 @@ describe("watchWebPort", () => {
     expect(await res.json()).toEqual({ ok: true })
   })
 
-  it("records that the port is open when the proxy says so", async () => {
+  it("records that the port holds a local session when the proxy says so", async () => {
     const { send } = install([
-      () => new Response("{}", { status: 200, headers: { "X-Cerid-Port-Access": "open" } }),
+      () => new Response("{}", { status: 200, headers: { "X-Cerid-Port-Access": "local-session" } }),
       () => new Response("{}", { status: 200, headers: { "X-Cerid-Port-Access": "signed-in" } }),
       () => new Response("{}", { status: 200 }),
     ])
 
     await send("/api/mcp/health/status")
-    expect(getPortAccess()).toBe("open")
+    expect(getPortAccess()).toBe("local-session")
 
     await send("/api/mcp/health/status")
     expect(getPortAccess()).toBe("signed-in")

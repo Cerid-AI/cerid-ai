@@ -31,15 +31,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import platform
 import re
-import shutil
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.data_sources.base import DataSource, DataSourceResult
 from core.utils.swallowed import log_swallowed_error
+from core.utils.swift_helper import resolve_swift_helper
 
 logger = logging.getLogger("ai-companion.data_sources.apple_mail")
 
@@ -62,21 +61,7 @@ _ISO_CURSOR = re.compile(r"^\d{4}-\d{2}-\d{2}T")
 
 
 def _resolve_helper_path() -> str | None:
-    override = os.getenv("CERID_HELPER_CERIDMAIL")
-    if override and os.path.exists(override):
-        return override
-    on_path = shutil.which(DEFAULT_HELPER_NAME)
-    if on_path:
-        return on_path
-    repo_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."),
-    )
-    dev_path = os.path.join(
-        repo_root, "packages", "desktop", "swift", "build", DEFAULT_HELPER_NAME,
-    )
-    if os.path.exists(dev_path):
-        return dev_path
-    return None
+    return resolve_swift_helper(DEFAULT_HELPER_NAME, env_var="CERID_HELPER_CERIDMAIL")
 
 
 class AppleMailDataSource(DataSource):

@@ -37,6 +37,7 @@ import httpx
 
 import config
 from config.constants import LOCAL_THROUGHPUT_PROBE_TIMEOUT_S
+from core.telemetry_kit.estate_telemetry import JobRun, job
 from core.utils.internal_llm import (
     _get_ollama_client,
     _get_pacing_gate,
@@ -44,6 +45,7 @@ from core.utils.internal_llm import (
     effective_local_model_async,
 )
 from core.utils.swallowed import log_swallowed_error
+from core.utils.tracing import background_request_id
 
 logger = logging.getLogger("ai-companion")
 
@@ -452,11 +454,18 @@ async def probe_local_throughput() -> None:
     ``quenchforge``). On timeout or failure the rate fields are left as
     they were (``None`` until a probe actually succeeds) and exactly one
     INFO line explains why.
+
+    Each probe writes one ``job.finished`` whose request id is the one the
+    model server logs, so the server's record names this caller.
     """
     provider = getattr(config, "INTERNAL_LLM_PROVIDER", "openrouter")
     if provider not in ("ollama", "quenchforge"):
         return
+    with background_request_id(), job("local_throughput_probe") as run:
+        await _measure_local_throughput(provider, run)
 
+
+async def _measure_local_throughput(provider: str, run: JobRun) -> None:
     base_url = _served_models_url()
     try:
         client = await _get_ollama_client()
@@ -505,6 +514,7 @@ async def probe_local_throughput() -> None:
                         "Local throughput probe discarded: prompt_n=%s of %s sent (cache hit)",
                         prompt_n, _PROBE_PROMPT_TOKENS,
                     )
+                    run.skip("prefix cache hit")
                     return
                 prompt_tok_s = timings.get("prompt_per_second")
                 gen_tok_s = timings.get("predicted_per_second")
@@ -545,10 +555,12 @@ async def probe_local_throughput() -> None:
                         gen_tok_s = _PROBE_GEN_TOKENS / elapsed
     except (TimeoutError, httpx.HTTPError, ValueError, KeyError) as exc:
         logger.info("Local throughput probe failed or timed out: %s: %s", type(exc).__name__, exc)
+        run.fail(type(exc).__name__)
         return
 
     if prompt_tok_s is None or gen_tok_s is None:
         logger.info("Local throughput probe returned no usable timing data")
+        run.fail("no timing data")
         return
 
     contended = held > _CONTENDED_HELD_THRESHOLD
@@ -560,6 +572,7 @@ async def probe_local_throughput() -> None:
             "Local throughput probe was contended (permits held=%d); keeping the "
             "previous quiet measurement", held,
         )
+        run.skip("contended")
         return
     cfg.local_probe_contended = contended
     cfg.local_prompt_tok_s = prompt_tok_s

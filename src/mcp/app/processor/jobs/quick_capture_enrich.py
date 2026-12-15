@@ -147,9 +147,10 @@ class QuickCaptureEnrichJob(BaseJob):
         chunk_patch: dict[str, Any] = {"metadata_mode": "enriched"}
         if title and title != filename:
             props["filename"] = title
-            props["title_derived"] = "true"
             chunk_patch["filename"] = title
-            chunk_patch["title_derived"] = "true"
+            # title_derived used to be stamped on the artifact and the chunk.
+            # Nothing reads it. Values already stored in Chroma are left alone
+            # (no migration).
 
         enrichment: dict[str, Any] = {}
         if self._mode != "manual":

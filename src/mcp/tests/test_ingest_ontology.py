@@ -103,6 +103,7 @@ def test_operational_domains_stay_out_of_taxonomy_and_still_have_a_vocabulary() 
         "anneal_decisions",
         "anneal_runs",
         "anneal_conversations",
+        "key_pii",
         "trading",
         "boardroom_foundation",
         "boardroom_routing_examples",

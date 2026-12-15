@@ -186,6 +186,44 @@ class KBResource:
         _raise_for_status(resp)
         return IngestResponse.model_validate(resp.json())
 
+    def ingest_document(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        domain: str,
+        permanode_id: str,
+        sensitivity: str,
+        decision: str,
+        reason: str,
+        verdict: str,
+        title: str = "",
+        timeout: Optional[float] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> IngestResponse:
+        """Multipart document ingest via ``POST /sdk/v1/ingest/document``.
+
+        The bytes are the upload. The stored artifact is whatever the server
+        keeps for ``verdict``. No path is sent.
+        """
+        resp = self._http.post(
+            self._client._url("/ingest/document"),
+            files={"file": (filename, content)},
+            data={
+                "domain": domain,
+                "permanode_id": permanode_id,
+                "sensitivity": sensitivity,
+                "decision": decision,
+                "reason": reason,
+                "verdict": verdict,
+                "title": title,
+            },
+            headers=self._client._write_headers(idempotency_key),
+            timeout=self._client._http_timeout(timeout),
+        )
+        _raise_for_status(resp)
+        return IngestResponse.model_validate(resp.json())
+
     def delete_artifact(
         self,
         artifact_id: str,
@@ -421,6 +459,40 @@ class AsyncKBResource:
             self._client._url("/ingest/upload"),
             files={"file": (filename, content)},
             params=_upload_params(domain, tags),
+            headers=self._client._write_headers(idempotency_key),
+            timeout=self._client._http_timeout(timeout),
+        )
+        _raise_for_status(resp)
+        return IngestResponse.model_validate(resp.json())
+
+    async def ingest_document(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        domain: str,
+        permanode_id: str,
+        sensitivity: str,
+        decision: str,
+        reason: str,
+        verdict: str,
+        title: str = "",
+        timeout: Optional[float] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> IngestResponse:
+        """Multipart document ingest via ``POST /sdk/v1/ingest/document``."""
+        resp = await self._http.post(
+            self._client._url("/ingest/document"),
+            files={"file": (filename, content)},
+            data={
+                "domain": domain,
+                "permanode_id": permanode_id,
+                "sensitivity": sensitivity,
+                "decision": decision,
+                "reason": reason,
+                "verdict": verdict,
+                "title": title,
+            },
             headers=self._client._write_headers(idempotency_key),
             timeout=self._client._http_timeout(timeout),
         )

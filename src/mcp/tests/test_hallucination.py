@@ -20,6 +20,8 @@ if "core.agents.query_agent" not in sys.modules:
     _stub = ModuleType("core.agents.query_agent")
     _stub.agent_query = None  # type: ignore[attr-defined]
     _stub.lightweight_kb_query = None  # type: ignore[attr-defined]
+    # conftest resets this cache with monkeypatch.setattr, which requires the name.
+    _stub._collection_count_cache = {}  # type: ignore[attr-defined]
     sys.modules["core.agents.query_agent"] = _stub
     import core.agents as _core_agents
     _core_agents.query_agent = _stub  # type: ignore[attr-defined]

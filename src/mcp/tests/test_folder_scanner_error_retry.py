@@ -61,3 +61,31 @@ async def test_file_that_errored_is_ingested_on_the_next_scan(tmp_path, scanner)
     assert len(scanner) == 2
     # Once it has been ingested the file is a duplicate again.
     assert [r.status for r in third] == ["duplicate"]
+
+
+@pytest.mark.asyncio
+async def test_a_path_outside_the_archive_is_skipped_and_not_ingested_as_text(tmp_path, monkeypatch):
+    redis = _DictRedis()
+    content_calls: list[object] = []
+
+    async def ingest_file(**kwargs):
+        raise ValueError(
+            f"Path '{kwargs['file_path']}' is outside the allowed archive directory (/archive)."
+        )
+
+    def ingest_content(*args, **kwargs):
+        content_calls.append(args)
+        return {"status": "success", "artifact_id": "art-x", "quality_score": 1.0}
+
+    monkeypatch.setattr(folder_scanner, "get_redis", lambda: redis)
+    monkeypatch.setattr(folder_scanner, "ingest_file", ingest_file)
+    monkeypatch.setattr(folder_scanner, "ingest_content", ingest_content)
+    (tmp_path / "note.md").write_text("# Note\n\nHousehold text that must not be stored.\n")
+
+    first = await _scan(tmp_path)
+    second = await _scan(tmp_path)
+
+    assert [r.status for r in first] == ["skipped"]
+    assert first[0].error_msg == "outside the allowed archive"
+    assert content_calls == []
+    assert [r.status for r in second] == ["duplicate"]

@@ -40,7 +40,7 @@ from utils.folder_privacy import WATCHED_FOLDER_KEY, owning_folder_id
 # an attachments folder is almost always export-artifact noise.
 _VAULT_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({
     ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
-    ".docx", ".xlsx", ".epub",
+    ".docx", ".xlsx",
 })
 
 logger = logging.getLogger("ai-companion.scanner")
@@ -503,6 +503,18 @@ async def scan_folder(
                             on_forgotten="skip",
                         )
                     except (OSError, ValueError) as _ingest_exc:
+                        # The archive boundary is a refusal. Falling through
+                        # would store the text with no permanode decision.
+                        if isinstance(_ingest_exc, ValueError) and "outside the allowed archive" in str(_ingest_exc):
+                            _record_file_scanned(redis, content_hash, file_path, "skipped")
+                            yield ScanResult(
+                                path=file_path,
+                                status="skipped",
+                                domain=domain,
+                                file_size_bytes=file_size,
+                                error_msg="outside the allowed archive",
+                            )
+                            continue
                         # AF-022: ingest_file failed (e.g. Path.resolve on a
                         # read-only overlay mount). Rebuild the layout-aware
                         # pre_chunked path and attachment recursion here too

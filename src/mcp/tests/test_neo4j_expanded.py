@@ -357,7 +357,7 @@ class TestGetArtifact:
             sub_category="scripts", tags='["tag1"]', keywords='["python"]',
             summary="A file", chunk_count=3, chunk_ids='["c1"]',
             ingested_at="2026-02-28T12:00:00Z", recategorized_at=None,
-            domain_name="coding",
+            client_source="gui", writers=["gui"], domain_name="coding",
         )
         session.run.return_value.single.return_value = record
 
@@ -381,6 +381,7 @@ class TestGetArtifact:
             sub_category=None, tags=None, keywords='[]',
             summary="", chunk_count=1, chunk_ids='[]',
             ingested_at="", recategorized_at=None, domain_name="coding",
+            client_source="", writers=None,
         )
         session.run.return_value.single.return_value = record
 

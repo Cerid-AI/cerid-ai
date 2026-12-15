@@ -11,6 +11,8 @@ set -euo pipefail
 
 CERID_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="$CERID_ROOT/.env"
+# shellcheck source=lib/data-root.sh
+source "$CERID_ROOT/scripts/lib/data-root.sh"
 BACKUP_DIR="$CERID_ROOT/backups"
 PYTHON_BIN="$CERID_ROOT/.venv/bin/python"
 STACK_HINT="Is the Cerid stack running? Try: ./start-cerid.sh"
@@ -44,7 +46,8 @@ Note — this is NOT a byte-level snapshot:
   export_all/import_all move data as rows (JSONL), not raw store files.
   For full disaster recovery of the underlying store data itself, also
   run ./scripts/backup-kb.sh, which snapshots
-  stacks/infrastructure/data/{neo4j,chroma,redis} directly (with a
+  the data root's {neo4j,chroma,redis} directories directly ($CERID_DATA_ROOT,
+  default stacks/infrastructure/data; with a
   container-pause quiesce dance for consistency).
 EOF
 }
@@ -237,7 +240,7 @@ PYEOF
     echo ""
     echo "NOTE: this is a LOGICAL (row-level) export, not a byte-level"
     echo "snapshot. For full disaster recovery of the raw store data"
-    echo "(stacks/infrastructure/data/{neo4j,chroma,redis}), also run:"
+    echo "($(cerid_data_root "$CERID_ROOT" "$ENV_FILE")/{neo4j,chroma,redis}), also run:"
     echo "  ./scripts/backup-kb.sh"
     echo ""
     echo "To restore: ./scripts/cerid-backup.sh --restore $archive_path"

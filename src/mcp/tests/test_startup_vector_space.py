@@ -17,8 +17,13 @@ from app.startup.invariants import probe_vector_space
 
 
 class _Collection:
-    def __init__(self, docs: list[str], embeddings: list[list[float]]) -> None:
-        self._docs, self._embs = docs, embeddings
+    def __init__(
+        self,
+        docs: list[str],
+        embeddings: list[list[float]],
+        metadatas: list[dict] | None = None,
+    ) -> None:
+        self._docs, self._embs, self._metas = docs, embeddings, metadatas
         self.offsets_read: list[int] = []
 
     def count(self) -> int:
@@ -26,10 +31,13 @@ class _Collection:
 
     def get(self, limit: int, include: list[str], offset: int = 0) -> dict:
         self.offsets_read.append(offset)
-        return {
+        out = {
             "documents": self._docs[offset:offset + limit],
             "embeddings": self._embs[offset:offset + limit],
         }
+        if self._metas is not None:
+            out["metadatas"] = self._metas[offset:offset + limit]
+        return out
 
 
 class _Client:
@@ -225,6 +233,9 @@ class TestHealthReportsAMismatchWithoutRestartLooping:
         payload = {
             "status": "healthy",
             "services": {"chromadb": "connected", "redis": "connected", "neo4j": "connected"},
+            # Stated, so the shared verdict does not read the process-wide routing
+            # snapshot, which an earlier test may have left with a degraded lane.
+            "inference_routing": {},
             "invariants": {"healthy_invariants": True, "embedding_vector_space": space},
         }
         app = FastAPI()
@@ -246,3 +257,224 @@ class TestHealthReportsAMismatchWithoutRestartLooping:
         resp = self._get({"status": status})
         assert resp.status_code == 200
         assert resp.json()["status"] == "healthy"
+
+
+def _at_cosine(cosine: float) -> list[float]:
+    """A unit vector whose cosine with ``[1, 0, 0]`` is ``cosine``."""
+    import math
+
+    return [cosine, math.sqrt(1.0 - cosine * cosine), 0.0]
+
+
+_AXIS = [1.0, 0.0, 0.0]
+_OTHER = [0.0, 0.0, 1.0]
+
+
+def _only(good: str):
+    """The serving model on ``good``, and an orthogonal vector for every other string."""
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        return [_AXIS if text == good else _OTHER for text in texts]
+
+    return embed
+
+
+def _always_other(_texts: list[str]) -> list[list[float]]:
+    return [_OTHER for _ in _texts]
+
+
+class TestLayoutChunksAreJudgedOnTheirEmbeddedText:
+    """A layout chunk stores ``Source: … | Domain: …\\n\\n{body}`` and was
+    embedded from ``{title}\\n\\n{body}`` (or the body alone). The probe has to
+    score that string. A different model on the same string stays out of space.
+    A token chunk is still scored on the document it stores."""
+
+    _BODY = "Group what you learned."
+    _TITLE = "KJ method"
+    _STORED = f"Source: kj-method.md | Domain: projects\n\n{_BODY}"
+    _EMBEDDED = f"{_TITLE}\n\n{_BODY}"
+
+    def _marked(self) -> _Collection:
+        return _Collection(
+            [self._STORED],
+            [_AXIS],
+            [{
+                "embed_form": "title_body",
+                "embed_title": self._TITLE,
+                "element_type": "MarkdownSection",
+                "filename": "kj-method.md",
+            }],
+        )
+
+    def test_a_layout_chunk_embedded_from_its_title_and_body_reads_in_space(self) -> None:
+        seen: list[str] = []
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            seen.extend(texts)
+            return _only(self._EMBEDDED)(texts)
+
+        out = probe_vector_space(_Client({"domain_projects": self._marked()}), embed)
+        assert seen == [self._EMBEDDED]
+        assert out["status"] == "ok"
+        assert out["out_of_space"] == 0
+        assert out["unverifiable"] == 0
+        assert out["collections"][0]["median_self_similarity"] >= 0.9
+
+    def test_the_same_chunk_embedded_by_another_model_reads_out_of_space(self) -> None:
+        out = probe_vector_space(_Client({"domain_projects": self._marked()}), _always_other)
+        assert out["status"] == "mismatch"
+        assert out["out_of_space"] == 1
+        assert out["unverifiable"] == 0
+        (m,) = out["mismatched"]
+        assert m["collection"] == "domain_projects"
+        assert m["fraction"] == 1.0
+
+    def test_a_token_chunk_is_still_judged_on_its_stored_text(self) -> None:
+        doc = "Source: notes.md | Domain: coding\n\nalpha"
+        seen: list[str] = []
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            seen.extend(texts)
+            assert texts == [doc]
+            return [_AXIS]
+
+        col = _Collection([doc], [_AXIS], metadatas=[{}])
+        out = probe_vector_space(_Client({"domain_coding": col}), embed)
+        assert seen == [doc]
+        assert out["status"] == "ok"
+        assert out["out_of_space"] == 0
+
+    def test_a_prechange_code_chunk_is_judged_on_its_body(self) -> None:
+        body = "def answer():\n    return 1\n"
+        stored = f"Source: app.py | Domain: coding\n\n{body}"
+        col = _Collection(
+            [stored],
+            [_AXIS],
+            [{"element_type": "CodeFunction", "filename": "app.py"}],
+        )
+        out = probe_vector_space(_Client({"domain_coding": col}), _only(body))
+        assert out["status"] == "ok"
+        assert out["unverifiable"] == 0
+
+        drifted = probe_vector_space(_Client({"domain_coding": col}), _always_other)
+        assert drifted["status"] == "mismatch"
+        assert drifted["out_of_space"] == 1
+
+    def test_a_prechange_markdown_chunk_hits_when_its_h1_was_the_title(self) -> None:
+        import json
+
+        body = "Streams are high-level async primitives."
+        title = "Streams"
+        stored = f"Source: asyncio-stream.md | Domain: coding\n\n{body}"
+        # The parser stored the pilcrow; the embedder saw the cleaned title.
+        meta = {
+            "element_type": "MarkdownSection",
+            "filename": "asyncio-stream.md",
+            "headers": json.dumps({"h1": "Streams¶"}),
+        }
+        col = _Collection([stored], [_AXIS], [meta])
+        out = probe_vector_space(_Client({"domain_coding": col}), _only(f"{title}\n\n{body}"))
+        assert out["status"] == "ok"
+        assert out["out_of_space"] == 0
+
+    def test_a_prechange_row_whose_title_is_not_on_the_chunk_is_unverifiable(self) -> None:
+        """Same model, wrong string: the measured 0.72-0.78 band. Not in space,
+        and not a mismatch — the title lives on the artifact, not the chunk."""
+        stored = f"Source: kj-method.md | Domain: projects\n\n{self._BODY}"
+        meta = {"element_type": "MarkdownSection", "filename": "kj-method.md", "headers": "{}"}
+        col = _Collection([stored], [_AXIS], [meta])
+
+        def same_model_wrong_text(_texts: list[str]) -> list[list[float]]:
+            return [_at_cosine(0.75)]
+
+        out = probe_vector_space(_Client({"domain_projects": col}), same_model_wrong_text)
+        assert out["status"] == "unverified"
+        assert out["out_of_space"] == 0
+        assert out["unverifiable"] == 1
+        assert out["collections"][0]["fraction"] is None
+
+    def test_a_different_model_on_that_same_prechange_row_is_still_flagged(self) -> None:
+        stored = f"Source: kj-method.md | Domain: projects\n\n{self._BODY}"
+        meta = {"element_type": "MarkdownSection", "filename": "kj-method.md", "headers": "{}"}
+        col = _Collection([stored], [_AXIS], [meta])
+        out = probe_vector_space(_Client({"domain_projects": col}), _always_other)
+        assert out["status"] == "mismatch"
+        assert out["out_of_space"] == 1
+        assert out["unverifiable"] == 0
+
+
+def test_layout_embed_text_strips_a_category_header_and_keeps_a_known_title() -> None:
+    import json
+
+    from app.startup.invariants import texts_for_space_check
+
+    code = "Source: app.py | Domain: coding | Category: api\n\ndef answer():\n    return 1\n"
+    check = texts_for_space_check(code, {"element_type": "CodeFunction", "filename": "app.py"})
+    assert check.exact is True
+    assert check.candidates == ("def answer():\n    return 1\n",)
+
+    body = "Group what you learned."
+    doc = f"Source: kj-method.md | Domain: projects\n\n{body}"
+    marked = texts_for_space_check(doc, {"embed_form": "title_body", "embed_title": "KJ method"})
+    assert marked.exact is True
+    assert marked.candidates == (f"KJ method\n\n{body}",)
+
+    frontmatter = texts_for_space_check(doc, {
+        "element_type": "MarkdownSection",
+        "frontmatter_json": json.dumps({"title": "'KJ method'"}),
+        "headers": json.dumps({"h1": "Affinity mapping"}),
+    })
+    assert frontmatter.exact is True
+    assert frontmatter.candidates == (f"KJ method\n\n{body}",)
+
+    docx = texts_for_space_check(
+        "Source: guide.docx | Domain: projects\n\nBody.",
+        {
+            "element_type": "MarkdownSection",
+            "filename": "guide.docx",
+            "chunk_index": 0,
+            "headers": {"h1": "Guide"},
+        },
+    )
+    assert docx.exact is True
+    assert docx.candidates == ("Guide\n\nBody.",)
+
+
+def test_the_check_names_its_embed_calls_by_request_id(monkeypatch) -> None:
+    """It runs in an executor thread with no request bound; the model server logs
+    the request id it sends, and its job.finished carries the same one."""
+    import json
+    import logging
+
+    from core.telemetry_kit.estate_telemetry import RecordFormatter
+    from core.utils.tracing import tracing_headers
+
+    sent: list[str] = []
+
+    def serving(texts: list[str]) -> list[list[float]]:
+        sent.append(tracing_headers("http://host.docker.internal:11434")["X-Request-ID"])
+        return _serving(texts)
+
+    lines: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(self.format(record))
+
+    handler = _Capture()
+    handler.setFormatter(RecordFormatter(service="memory", owner="cerid-ai-internal"))
+    logger = logging.getLogger("estate_telemetry.job")
+    old_level, old_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        TestTheSnapshotCarriesWhenItWasTaken._run(monkeypatch, serving)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+
+    records = [json.loads(line) for line in lines]
+    assert [r["job"] for r in records] == ["vector_space_check"]
+    assert sent and set(sent) == {records[0]["request_id"]}

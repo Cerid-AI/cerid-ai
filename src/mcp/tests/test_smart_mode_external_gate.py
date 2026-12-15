@@ -28,10 +28,17 @@ def _kb(relevance: float | None, **extra: Any) -> dict[str, Any]:
 
 async def _ask(kb: dict[str, Any], query: str = "how does the reranker blend scores") -> tuple[dict, AsyncMock]:
     fetch = AsyncMock(return_value=EXTERNAL)
+    # The single web row is scored. A low cross-encoder score would drop it,
+    # which is not what this gate test is about.
     with (
         patch("core.agents.query_agent.agent_query", new=AsyncMock(return_value=kb)),
         patch("app.agents.retrieval_orchestrator._query_external_sources", new=fetch),
         patch("config.RETRIEVAL_QUALITY_THRESHOLD", 0.6),
+        patch("core.retrieval.reranker._score_pairs", lambda _q, docs: [1.0] * len(docs)),
+        patch("config.RERANK_MODE", "cross_encoder"),
+        patch("config.ENABLE_CASCADE_RERANK", False),
+        patch("core.agents.query_agent._maybe_rerank_via_quenchforge", new=AsyncMock(return_value=None)),
+        patch("core.agents.query_agent._maybe_rerank_via_sidecar", new=AsyncMock(return_value=None)),
     ):
         result = await orchestrated_query(
             query=query, rag_mode="smart", chroma_client=None, redis_client=None, neo4j_driver=None,

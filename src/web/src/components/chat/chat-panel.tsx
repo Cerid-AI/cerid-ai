@@ -21,6 +21,8 @@ import { HallucinationPanel } from "@/components/audit/hallucination-panel"
 import { VerificationStatusBar } from "@/components/audit/verification-status-bar"
 import { ChatDashboard } from "./chat-dashboard"
 import { ModelSwitchDialog } from "./model-switch-dialog"
+import { PrivateCloudNotice } from "./private-cloud-notice"
+import { pickLocalModel } from "@/lib/private-send-guard"
 import { useChat, type ModelFallbackEvent } from "@/hooks/use-chat"
 import { useChatSend } from "@/hooks/use-chat-send"
 import { useConversationsContext } from "@/contexts/conversations-context"
@@ -30,10 +32,12 @@ import { useContextSources } from "@/hooks/use-context-sources"
 import { useSettings } from "@/hooks/use-settings"
 import { useModelRouter } from "@/hooks/use-model-router"
 import { useModelSwitch } from "@/hooks/use-model-switch"
+import { usePrivateCloudGate } from "@/hooks/use-private-cloud-gate"
 import { useSmartSuggestions } from "@/hooks/use-smart-suggestions"
 import { useVerificationOrchestrator } from "@/hooks/use-verification-orchestrator"
 import { UploadDialog } from "@/components/kb/upload-dialog"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import { fetchSetupStatus } from "@/lib/api/settings"
 import { fetchRoutingInfo } from "@/lib/api/routing"
 import { deriveDefaultModel } from "@/lib/derive-defaults"
@@ -108,6 +112,7 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
     inlineMarkups, toggleInlineMarkups,
     expertVerification, toggleExpertVerification,
     privateModeEnabled, privateModeLevel, togglePrivateMode, changePrivateModeLevel,
+    contextCompression,
   } = useSettings()
 
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null)
@@ -139,6 +144,7 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
   // previously hardcoded to MODELS[0] (Claude Sonnet 4.6), which failed on
   // the first message for users who only configured OpenAI or no provider
   // capable of that model. See lib/derive-defaults.ts for the priority table.
+  const queryClient = useQueryClient()
   const { data: setupStatusForDefault } = useQuery({
     queryKey: ["setup-status"],
     queryFn: fetchSetupStatus,
@@ -310,6 +316,17 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
 
   const currentModelObj = useMemo(() => MODELS.find((m) => m.id === selectedModel) ?? MODELS[0], [selectedModel])
 
+  // --- Private Mode cloud gate: one acceptance rule for the chat send, the
+  // model-switch summary and automatic verification ---
+  const { data: localChatStatus } = useQuery({
+    queryKey: ["ollama-status-private-send"],
+    queryFn: fetchOllamaStatus,
+    enabled: privateModeLevel >= 1,
+    staleTime: 15_000,
+    retry: false,
+  })
+  const cloudGate = usePrivateCloudGate(privateModeLevel, pickLocalModel(localChatStatus))
+
   // --- Verification orchestrator ---
   const {
     halReport,
@@ -325,7 +342,9 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
     claimUpdates,
     expertVerifiedClaims,
     handleClaimUpdate,
+    privateSkip,
   } = useVerificationOrchestrator({
+    cloudGate,
     activeMessages: active?.messages,
     activeId: activeId ?? null,
     isStreaming,
@@ -419,6 +438,7 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
 
   const { pendingSwitch, isSummarizing, initSwitch, executeSwitch, cancelSwitch } =
     useModelSwitch({
+      cloudGate,
       currentModel: currentModelObj,
       messages: active?.messages ?? [],
       onModelChange: (modelId) => {
@@ -432,6 +452,7 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
       onClearMessages: () => {
         if (activeId) clearMessages(activeId)
       },
+      contextCompression,
     })
 
   // Sync model selector and reset router when switching conversations
@@ -454,7 +475,8 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
   })
 
   // --- Chat send (extracted hook) ---
-  const { autoRouteNotice, lastAutoInjectCount, resetAutoInjectCount, handleSend, handleRegenerate } = useChatSend({
+  const { cloudSendNotice, resolveCloudSend, autoRouteNotice, lastAutoInjectCount, resetAutoInjectCount, handleSend, handleRegenerate } = useChatSend({
+    cloudGate,
     activeId: activeId ?? null,
     activeMessages: active?.messages,
     create,
@@ -480,6 +502,8 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
     clearInjected,
     privateModeLevel,
     memoryEnabled: contextSources.memory !== false,
+    contextSources,
+    contextCompression,
     // Do not stamp the previous turn's orchestrated degradation onto this
     // send — that made every follow-up show an instant "budget exceeded"
     // banner. handleSend still records degradation from a THIS-turn query.
@@ -509,12 +533,13 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
             // A private chat is never stored, so nothing is linked to it.
             conversationId: active && !active.private ? active.id : undefined,
           })
+          invalidateKnowledgeCounts(queryClient)
         } catch (err) {
           notifyError(err, { op: "chat.fileUpload", file: file.name })
         }
       }
     },
-    [pendingChatFiles, active],
+    [pendingChatFiles, active, queryClient],
   )
 
   const handleCorrection = useCallback(
@@ -526,15 +551,15 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
 
       // Truncate conversation at the corrected message (remove it and everything after)
       const truncated = msgs.slice(0, idx)
-      replaceMessages(activeId, truncated)
-
       // E1 CR-079: re-send the correction through the SAME payload-assembly path
       // as a normal send (handleSend) so it gets KB auto-injection, private-mode
       // gating, degradedReason, and auto-routing — the raw send() bypassed all of
       // that, so corrections reached the model context-free and unrouted. Pass the
       // truncated history explicitly (baseMessages) to avoid handleSend reading the
       // stale pre-truncation activeMessages from its closure.
-      handleSend(`[Correction] ${correction}`, truncated)
+      // The truncation runs after the Private Mode notice, so cancelling it
+      // keeps the corrected answer.
+      handleSend(`[Correction] ${correction}`, truncated, () => replaceMessages(activeId, truncated))
     },
     [activeId, active, replaceMessages, handleSend],
   )
@@ -579,24 +604,21 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
             <div className="w-full space-y-2">
               <p className="text-xs font-medium text-muted-foreground">Recent</p>
               <div className="space-y-1.5">
-                {recentConversations.map((c) => {
-                  const preview = c.messages.at(-1)?.content?.slice(0, 80) || "Empty conversation"
-                  return (
-                    <button
-                      key={c.id}
-                      className="flex w-full items-start gap-2.5 rounded-lg border bg-card px-3 py-2.5 text-left transition-colors hover:bg-accent"
-                      onClick={() => setActiveId(c.id)}
-                    >
-                      <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm">{preview}</p>
-                        <p className="text-label-sm text-muted-foreground">
-                          {c.messages.length} message{c.messages.length !== 1 ? "s" : ""}
-                        </p>
-                      </div>
-                    </button>
-                  )
-                })}
+                {recentConversations.map((c) => (
+                  <button
+                    key={c.id}
+                    className="flex w-full items-start gap-2.5 rounded-lg border bg-card px-3 py-2.5 text-left transition-colors hover:bg-accent"
+                    onClick={() => setActiveId(c.id)}
+                  >
+                    <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm">{c.title}</p>
+                      <p className="text-label-sm text-muted-foreground">
+                        {c.messages.length} message{c.messages.length !== 1 ? "s" : ""}
+                      </p>
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
           )}
@@ -975,6 +997,13 @@ export function ChatPanel({ onOpenSidebar }: ChatPanelProps = {}) {
 
       {/* Candidates this chat proposed, for the operator to confirm on the Deck. */}
       <ChatConfirmLink conversationId={active.id} streaming={isStreaming} />
+
+      {cloudSendNotice && <PrivateCloudNotice notice={cloudSendNotice} onChoose={resolveCloudSend} />}
+      {privateSkip && !cloudSendNotice && (
+        <div role="status" className="border-t bg-amber-500/10 px-4 py-1 text-xs">
+          Verification skipped: Private Mode is on and {privateSkip.model} runs in the cloud ({privateSkip.provider}). Send to {privateSkip.provider} once, or press Verify, to check this answer.
+        </div>
+      )}
 
       {/* Input */}
       <ChatInput

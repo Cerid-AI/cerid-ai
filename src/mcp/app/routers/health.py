@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 import config
 from app.deps import get_chroma, get_neo4j, get_redis
+from app.observability.dependency_health import evaluate_health
 from config.constants import HEALTH_STATUS_CACHE_TTL_S
 from core.routing.provider_state import active_provider as _active_provider
 from core.routing.provider_state import is_local_provider as _is_local_provider
@@ -211,34 +212,94 @@ def _probe_local_server(base_url: str) -> dict:
         return result
 
 
-def health_check() -> dict:
-    """Public — also called by mcp_sse.py execute_tool."""
-    status = {"chromadb": "unknown", "redis": "unknown", "neo4j": "unknown"}
+def _chromadb_state() -> str:
+    """Connected, or ``error: …`` for the /health services map.
+
+    ``heartbeat`` runs on every check. ``get_chroma`` only does that on the
+    first connect, so a later outage would otherwise stay "connected".
+    """
     try:
-        get_chroma()
-        status["chromadb"] = "connected"
+        client = get_chroma()
+        heartbeat = getattr(client, "heartbeat", None)
+        if callable(heartbeat):
+            heartbeat()
+        return "connected"
     except Exception as exc:
-        log_swallowed_error('app.routers.health', exc)
-        status["chromadb"] = f"error: {exc}"
+        log_swallowed_error("app.routers.health", exc)
+        return f"error: {exc}"
+
+
+def _redis_state() -> str:
     try:
-        get_redis()
-        status["redis"] = "connected"
+        client = get_redis()
+        client.ping()
+        return "connected"
     except Exception as exc:
-        log_swallowed_error('app.routers.health', exc)
-        status["redis"] = f"error: {exc}"
+        log_swallowed_error("app.routers.health", exc)
+        return f"error: {exc}"
+
+
+def _neo4j_state() -> str:
     try:
         driver = get_neo4j()
         if driver is None:
-            status["neo4j"] = "disabled (lightweight mode)"
-        else:
-            # get_neo4j() validates auth on first connect, but verify on every
-            # health check by running a trivial query (catches stale sessions).
-            with driver.session() as session:
-                session.run("RETURN 1").consume()
-            status["neo4j"] = "connected"
+            return "disabled (lightweight mode)"
+        # get_neo4j() validates auth on first connect, but verify on every
+        # health check by running a trivial query (catches stale sessions).
+        with driver.session() as session:
+            session.run("RETURN 1").consume()
+        return "connected"
     except Exception as exc:
-        log_swallowed_error('app.routers.health', exc)
-        status["neo4j"] = f"error: {exc}"
+        log_swallowed_error("app.routers.health", exc)
+        return f"error: {exc}"
+
+
+def _store_probes() -> tuple[tuple[str, Any], ...]:
+    return (
+        ("neo4j", _neo4j_state),
+        ("chromadb", _chromadb_state),
+        ("redis", _redis_state),
+    )
+
+
+def _legacy_status(services: dict[str, str]) -> str:
+    """ok → healthy, anything worse → degraded. The words /health already uses."""
+    _code, body = evaluate_health(services=services)
+    return "healthy" if body["status"] == "ok" else "degraded"
+
+
+def apply_shared_verdict(payload: dict) -> None:
+    """Write the shared verdict onto ``payload["status"]``.
+
+    Does not heal a payload that already says degraded: a caller can carry a
+    degraded verdict this function does not name (the embed-config warning is
+    one of those, and it must not flip the status back to healthy). An empty
+    services map is a build that did not probe; leave its status alone. HTTP
+    codes are the caller's, unchanged.
+    """
+    if payload.get("status") == "degraded":
+        return
+    services = payload.get("services")
+    if not isinstance(services, dict) or not services:
+        return
+    routing = payload.get("inference_routing")
+    invariants = payload.get("invariants")
+    _code, body = evaluate_health(
+        services=services,
+        inference_routing=routing if isinstance(routing, dict) else None,
+        invariants=invariants if isinstance(invariants, dict) else None,
+        load_missing_signals=True,
+    )
+    payload["status"] = "healthy" if body["status"] == "ok" else "degraded"
+
+
+def health_check() -> dict:
+    """Public — also called by mcp_sse.py execute_tool."""
+    status = {
+        "chromadb": _chromadb_state(),
+        "redis": _redis_state(),
+        "neo4j": _neo4j_state(),
+    }
     # Circuit breaker states — every registered breaker, not a hardcoded pair.
     # Naming "ollama" here reported the state of a breaker a quenchforge
     # deployment never touches (and get_breaker() would have created it on
@@ -292,6 +353,14 @@ def health_check() -> dict:
         log_swallowed_error("app.routers.health.wiki_freshness_snapshot", exc)
         wiki_health = {"error": "snapshot_failed"}
 
+    # Permanode decision-gate skips by reason (app.observability.permanode_gate).
+    try:
+        from app.observability.permanode_gate import skip_counts
+        permanode_gate_skips = skip_counts(get_redis())
+    except Exception as exc:
+        log_swallowed_error("app.routers.health.permanode_gate_skips", exc)
+        permanode_gate_skips = {"error": "unavailable"}
+
     # §7.1 regression guard — surface the resolved knowledge-pack registry
     # path + pack count so a path-resolution break (the historical "registry
     # serves 0" failure) is visible in every health probe instead of only
@@ -299,7 +368,7 @@ def health_check() -> dict:
     knowledge_packs_health = _knowledge_packs_snapshot()
 
     result: dict = {
-        "status": "healthy" if all(v == "connected" for v in status.values()) else "degraded",
+        "status": _legacy_status(status),
         "version": get_version(),
         "services": status,
         "circuit_breakers": breaker_states,
@@ -307,6 +376,7 @@ def health_check() -> dict:
         "embedding_cache": embedding_cache_stats,
         "wiki_freshness": wiki_health,
         "knowledge_packs": knowledge_packs_health,
+        "permanode_gate_skips": permanode_gate_skips,
         # Which backend serves the internal LLM. Read through the one runtime
         # authority so a quenchforge host is not reported (or labelled in the
         # status strip) as Ollama, and so a runtime switch needs no restart.
@@ -320,11 +390,37 @@ def health_check() -> dict:
         "key_present": get_encryptor() is not None,
         "fields_covered": len(CHROMA_ENCRYPTED_FIELDS),
     }
+    result["spans"] = _spans_health()
     if ollama_status is not None:
         result["ollama"] = {**ollama_status, "effective_local_model": effective_local_model()}
     if ollama_enabled or _is_local_provider():
         result["local_model_server"] = _probe_local_server(_local_backend_url())
     return result
+
+
+def _spans_health() -> dict:
+    """Whether ingest can mask, and how many artifacts wait for it. A count
+    that could not be read is None (unreported), never 0."""
+    from core.privacy.registry import known_values
+    from core.privacy.store import get_span_store, store_ready
+
+    ready = store_ready()
+    registry = known_values()
+    try:
+        pending: int | None = len(get_span_store().held_enrichment())
+    except Exception as exc:  # noqa: BLE001 — observability boundary
+        log_swallowed_error("app.routers.health.spans", exc)
+        pending = None
+    from core.privacy.mask_guard import alerts
+
+    return {
+        "store_ready": ready,
+        "registry_ready": registry.ready,
+        **({"registry_reason": registry.reason} if not registry.ready else {}),
+        **({"registry_legacy_rows": registry.legacy_rows} if registry.legacy_rows else {}),
+        "enrichment_pending": pending,
+        "mask_hit_alerts": alerts(),
+    }
 
 
 def _knowledge_packs_snapshot() -> dict:
@@ -360,15 +456,27 @@ def _wiki_freshness_snapshot(driver) -> dict:
     Single Cypher query returning:
       * total_entities — denominator for coverage
       * entities_with_summary — numerator for coverage
-      * entities_active — entities with mention_count >= 5
+      * entities_active — entities with mention_count >= WIKI_ACTIVE_MIN_MENTIONS
       * entities_active_with_summary — coverage among active entities
-      * p95_summary_age_hours — staleness for active entities with summaries
-      * unresolved_contradictions — :HAS_CONTRADICTION edges to entities
-        whose summary_updated_at is older than the latest finding
+      * unresolved_contradictions — entities whose summary is older than a
+        finding (``UNRESOLVED_CONTRADICTION_PREDICATE``, shared with the
+        scheduler's resolver), excluding entities parked for a human
+      * contradictions_needing_human[_by_reason] — entities the resolver
+        parked with a stored reason (junk name, human-edit protected, refresh
+        skipped/failed)
+      * coverage_target / summarised_scope / coverage_note — the deliberate
+        scope of summarisation, explaining the total-coverage gap
     """
     if driver is None:
         return {"available": False, "reason": "neo4j_unavailable"}
 
+    from app.db.neo4j.wiki import (  # noqa: PLC0415
+        NEEDS_HUMAN_PREDICATE,
+        UNRESOLVED_CONTRADICTION_PREDICATE,
+        summary_gap_breakdown,
+    )
+
+    active_min = int(config.WIKI_ACTIVE_MIN_MENTIONS)
     try:
         with driver.session() as session:
             # Coverage + active counts
@@ -377,31 +485,49 @@ def _wiki_freshness_snapshot(driver) -> dict:
                 MATCH (e:Entity)
                 WITH count(e) AS total,
                      sum(CASE WHEN e.summary IS NOT NULL THEN 1 ELSE 0 END) AS with_summary,
-                     sum(CASE WHEN coalesce(e.mention_count, 0) >= 5 THEN 1 ELSE 0 END) AS active,
-                     sum(CASE WHEN coalesce(e.mention_count, 0) >= 5 AND e.summary IS NOT NULL THEN 1 ELSE 0 END) AS active_with_summary
+                     sum(CASE WHEN coalesce(e.mention_count, 0) >= $active_min THEN 1 ELSE 0 END) AS active,
+                     sum(CASE WHEN coalesce(e.mention_count, 0) >= $active_min AND e.summary IS NOT NULL THEN 1 ELSE 0 END) AS active_with_summary
                 RETURN total, with_summary, active, active_with_summary
-                """
+                """,
+                active_min=active_min,
             ).single()
             total = int(cov["total"] or 0) if cov else 0
             with_summary = int(cov["with_summary"] or 0) if cov else 0
             active = int(cov["active"] or 0) if cov else 0
             active_with_summary = int(cov["active_with_summary"] or 0) if cov else 0
 
-            # Unresolved contradictions
-            unresolved = session.run(
-                """
+            # Contradictions: ONE predicate (finding newer than summary),
+            # shared with the scheduler's resolver. Entities the resolver
+            # parked for a human are reported separately, with the reason.
+            contra = session.run(
+                f"""
                 MATCH (e:Entity)-[:HAS_CONTRADICTION]->(f:ContradictionFinding)
-                WHERE e.summary IS NULL
-                   OR e.summary_updated_at IS NULL
-                   OR e.summary_updated_at < f.detected_at
-                RETURN count(DISTINCT e) AS c
+                WHERE {UNRESOLVED_CONTRADICTION_PREDICATE}
+                WITH e, collect(CASE WHEN {NEEDS_HUMAN_PREDICATE} THEN true ELSE false END) AS parked
+                RETURN e.wiki_needs_human_reason AS reason,
+                       all(p IN parked WHERE p) AS needs_human
                 """
-            ).single()
-            unresolved_count = int(unresolved["c"] or 0) if unresolved else 0
+            )
+            unresolved_count = 0
+            needs_human_by_reason: dict[str, int] = {}
+            for row in contra:
+                if row["needs_human"]:
+                    reason = row["reason"] or "unknown"
+                    needs_human_by_reason[reason] = needs_human_by_reason.get(reason, 0) + 1
+                else:
+                    unresolved_count += 1
 
-            # Wiki log activity in the last 24h
             from datetime import datetime, timedelta, timezone
 
+            # Why active entities have no summary: one aggregate query.
+            backoff_days = int(os.environ.get("WIKI_REFRESH_SKIP_BACKOFF_DAYS", "7"))
+            gap = summary_gap_breakdown(
+                session,
+                active_min,
+                (datetime.now(tz=timezone.utc) - timedelta(days=backoff_days)).isoformat(),
+            )
+
+            # Wiki log activity in the last 24h
             last_day = (datetime.now(tz=timezone.utc) - timedelta(hours=24)).isoformat()
             activity = session.run(
                 "MATCH (k:KnowledgeLog) WHERE k.ts >= $since RETURN count(k) AS c",
@@ -424,7 +550,27 @@ def _wiki_freshness_snapshot(driver) -> dict:
             "active_entities": active,
             "active_entities_with_summary": active_with_summary,
             "active_coverage_pct": active_coverage_pct,
+            "active_without_summary": {
+                "no_source": gap["no_source"],
+                "backoff": gap["backoff"],
+                "backoff_by_reason": gap["backoff_by_reason"],
+                "eligible": gap["eligible"],
+            },
             "unresolved_contradictions": unresolved_count,
+            "contradictions_needing_human": sum(needs_human_by_reason.values()),
+            "contradictions_needing_human_by_reason": needs_human_by_reason,
+            "summarised_scope": f"mention_count>={active_min}",
+            "coverage_target": {
+                "scope": "active_entities",
+                "min_mentions": active_min,
+                "metric": "active_coverage_pct",
+            },
+            "coverage_note": (
+                f"Only entities with mention_count >= {active_min} are "
+                "deliberately summarised (daily backfill). coverage_pct counts "
+                "every entity, so it stays low by design; track "
+                "active_coverage_pct against the target."
+            ),
             "log_activity_24h": log_activity_24h,
         }
     except Exception as exc:
@@ -615,7 +761,7 @@ def degradation_status() -> dict:
                 _openrouter_auth_cache = False
         _openrouter_auth_cache_ts = now
     base["openrouter_auth_ok"] = _openrouter_auth_cache
-
+    apply_shared_verdict(base)
     return base
 
 
@@ -677,12 +823,13 @@ def _invariants_snapshot() -> dict:
             from app.startup.invariants import (
                 _probe_chroma,
                 _probe_nli,
+                fact_orphan_warnings,
                 get_vector_space_snapshot,
                 healthy_from,
             )
             try:
                 if chroma is not None:
-                    snap.update(_probe_chroma(chroma))
+                    snap.update(_probe_chroma(chroma, neo4j_driver))
             except Exception as exc:
                 log_swallowed_error('app.routers.health', exc)
                 errs = snap["errors"]
@@ -690,6 +837,7 @@ def _invariants_snapshot() -> dict:
                     errs.append(f"chroma: {exc}")
             snap.update(_probe_nli())
             snap["healthy_invariants"] = healthy_from(snap)
+            snap["invariant_warnings"] = fact_orphan_warnings(snap.get("fact_orphans", 0))
             snap["embedding_vector_space"] = get_vector_space_snapshot()
             snap["mcp"] = _mcp_tool_summary()
             return snap
@@ -705,6 +853,7 @@ def _invariants_snapshot() -> dict:
         # fresh verdict from one the embedder was down for.
         from app.startup.invariants import (
             _probe_nli,
+            fact_orphan_warnings,
             get_invariants_snapshot,
             get_vector_space_snapshot,
             healthy_from,
@@ -714,6 +863,7 @@ def _invariants_snapshot() -> dict:
         snap.update(_probe_nli())
         if not pending:
             snap["healthy_invariants"] = healthy_from(snap)
+            snap["invariant_warnings"] = fact_orphan_warnings(snap.get("fact_orphans", 0))
         snap["embedding_vector_space"] = get_vector_space_snapshot()
         snap["mcp"] = _mcp_tool_summary()
         return snap
@@ -981,6 +1131,23 @@ def _build_health_payload() -> dict:
     """
     result = health_check()
     result["invariants"] = _invariants_snapshot()
+    # Encryption key. Reported as an invariant but deliberately NOT folded into
+    # ``healthy_invariants`` (503) or the overall ``status``: encryption is
+    # opt-in, so every existing keyless install would flip to degraded/503 —
+    # tests/beta/smoke.sh S-02 and the slo-live-stack gate both require
+    # status == "healthy" — and a restart cannot supply a key, so a 503 would
+    # only make the orchestrator unhappy without any remedy it can apply.
+    try:
+        from utils.encryption_key import key_invariant
+
+        result["invariants"]["encryption_key"] = key_invariant(
+            os.getenv("CERID_ENCRYPTION_KEY", "")
+        )
+    except Exception as _exc:  # noqa: BLE001 — observability augmentation only
+        log_swallowed_error("app.routers.health.encryption_key", _exc)
+        result["invariants"]["encryption_key"] = {
+            "ok": False, "state": "unknown", "reason": "key check failed",
+        }
     # Paid-feature liveness. The invariant worth watching is `entitled and not
     # loaded`: the customer is paying for a feature whose implementation the
     # runtime dropped. Three Pro plugins sat in exactly that state because
@@ -1184,14 +1351,21 @@ async def health_check_endpoint():
     )
     if degraded_lanes:
         result["degraded_lanes"] = degraded_lanes
-        if result.get("status") == "healthy":
-            result["status"] = "degraded"
-    # A vector-space mismatch returns near-noise retrieval with no error, so it
-    # must be visible — but as "degraded" at 200, never 503: a restart cannot
-    # change which model built the index, so a 503 would restart-loop the stack.
-    space = (result.get("invariants") or {}).get("embedding_vector_space") or {}
-    if space.get("status") == "mismatch" and result.get("status") == "healthy":
-        result["status"] = "degraded"
+    # EMBEDDING_MODEL, the served embed model and the stored vector space must
+    # name one model. The detail lives on inference_routing.embed.config_mismatch;
+    # this lifts it to a top-level warning that stands apart from ``status``,
+    # which may already read degraded for an unrelated reason.
+    embed_mismatch = ((result.get("inference_routing") or {}).get("embed") or {}).get("config_mismatch")
+    if embed_mismatch:
+        result["warnings"] = [
+            *(result.get("warnings") or []),
+            {"code": "embed_config_mismatch", "conflicts": embed_mismatch.get("conflicts", [])},
+        ]
+    # The status string is the shared verdict (stores, lanes, vector space,
+    # fact orphans). HTTP stays on the services and invariants gate above:
+    # a lane, a mismatch or fact orphans read degraded at 200, because a
+    # restart cannot repair them and a 503 would restart-loop the stack.
+    apply_shared_verdict(result)
     if http_status == HTTPStatus.OK:
         return result
     return JSONResponse(content=result, status_code=503)
@@ -1218,6 +1392,35 @@ async def health_status_endpoint():
     probe on every call.
     """
     return await _health_status_cache.get()
+
+
+@router.get("/healthz")  # response-model-allowed: estate health document
+async def healthz_endpoint():
+    """Estate /healthz. 200 for ok and degraded, 503 for down.
+
+    Same verdict as /health and /health/status. Those two keep their bodies
+    and status codes until T4 moves the Hub. No credential: checks carry a
+    fixed phrase, never the exception text.
+    """
+    code, body = await asyncio.to_thread(
+        evaluate_health,
+        probes=_store_probes(),
+        load_missing_signals=True,
+    )
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/jobs/expected")  # response-model-allowed: estate job schedule
+def jobs_expected_endpoint():
+    """Live schedule for the telemetry plane. No credential.
+
+    Each job is the id ``job.finished`` writes, the trigger, and the next
+    run. 503 with an empty list when the scheduler is not running.
+    """
+    from app.scheduler import jobs_expected_body
+
+    code, body = jobs_expected_body()
+    return JSONResponse(status_code=code, content=body)
 
 
 @router.get("/collections")  # response-model-allowed: dynamic response (shape varies)

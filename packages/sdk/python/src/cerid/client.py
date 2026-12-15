@@ -42,11 +42,13 @@ class CeridClient(_BaseClient):
         client_id: str,
         api_key: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
+        run_id: Optional[str] = None,
     ) -> None:
-        super().__init__(base_url, client_id, api_key, timeout)
+        super().__init__(base_url, client_id, api_key, timeout, run_id=run_id)
         self._http = httpx.Client(
             headers=self._build_headers(),
             timeout=self.timeout,
+            event_hooks={"request": [self._stamp_request]},
         )
         self._kb: Optional[KBResource] = None
         self._verify: Optional[VerifyResource] = None

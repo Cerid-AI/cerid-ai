@@ -9,12 +9,14 @@ instead of failing entirely.
 
 Tiers (highest → lowest):
   FULL    — All features available (RAG, reranking, graph, verification)
-  LITE    — Reduced retrieval (top-k only, skip reranking/decomposition)
+  LITE    — Reduced retrieval (top-k only, skip reranking/decomposition).
+            Also the ceiling when the stored index is outside the serving
+            embedder's vector space: retrieval and generation stay available.
   DIRECT  — No retrieval; LLM parametric knowledge only
   CACHED  — Semantic cache hits only; no new LLM calls
   OFFLINE — Static error responses only
 
-Dependencies: utils/circuit_breaker.py, deps.py (Redis check)
+Dependencies: utils/circuit_breaker.py, deps.py (Redis check), app/startup/invariants.py (vector-space snapshot)
 Error types: none (this module never raises — it only reports status)
 """
 
@@ -98,6 +100,23 @@ def _redis_down() -> bool:
         return True
 
 
+def _vector_space_mismatch() -> bool:
+    """True when the serving embedder does not reproduce the stored index.
+
+    A missing module, a non-dict snapshot, or any probe failure means there
+    is no mismatch to report. This module never raises.
+    """
+    try:
+        from app.startup.invariants import get_vector_space_snapshot
+
+        snap = get_vector_space_snapshot()
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(snap, dict):
+        return False
+    return snap.get("status") == "mismatch"
+
+
 class DegradationManager:
     """Determines the current system capability tier."""
 
@@ -121,6 +140,12 @@ class DegradationManager:
             return DegradationTier.DIRECT
         if chromadb_open:
             return DegradationTier.LITE
+        # A vector-space mismatch is not an outage. LITE is the lowest tier
+        # that still reports can_retrieve / can_verify / can_generate, so the
+        # degradation_tier alert fires while retrieval stays available.
+        # Breaker and Redis tiers above are worse and already returned.
+        if _vector_space_mismatch():
+            return DegradationTier.LITE
         return DegradationTier.FULL
 
     def can_retrieve(self) -> bool:
@@ -140,11 +165,13 @@ class DegradationManager:
     def status_report(self) -> dict:
         """Return tier, per-service status, and list of degraded features."""
         tier = self.current_tier()
+        vector_mismatch = _vector_space_mismatch()
         svc = {
             "chromadb": "down" if _any_open(_CHROMADB_BREAKERS) else "up",
             "neo4j": "down" if _any_open(_NEO4J_BREAKERS) else "up",
             "llm": "down" if _all_open(_configured_llm_breakers()) else "up",
             "redis": "down" if _redis_down() else "up",
+            "embedding_vector_space": "mismatch" if vector_mismatch else "ok",
         }
         degraded: list[str] = []
         if tier is not DegradationTier.FULL:
@@ -156,4 +183,6 @@ class DegradationManager:
                 degraded.extend(["generation", "verification"])
             if svc["redis"] == "down":
                 degraded.extend(["cache", "rate_limiting", "audit_log"])
+            if vector_mismatch:
+                degraded.append("embedding_vector_space")
         return {"tier": tier.value, "services": svc, "degraded_features": degraded}

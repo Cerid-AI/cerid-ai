@@ -24,6 +24,8 @@ import { NodeCircleProgram, createNodeCompoundProgram } from "sigma/rendering"
 import type { NodeProgramType } from "sigma/rendering"
 import { Loader2, X, Link2, Users, ShieldCheck, Maximize2 } from "lucide-react"
 import { PaneError } from "@/components/ui/pane-error"
+import { SubjectsNotComputed, SUBJECT_COMPUTE_JOBS, SUBJECT_PANES } from "@/components/subjects/subjects-not-computed"
+import { useArtifactCount } from "@/components/subjects/use-artifact-count"
 import type { GraphMapResponse, CommunityHull, MapLayout } from "@/lib/api/graph-map"
 import type { MapConfig } from "./map-config"
 import { LABEL_DENSITY_VALUES } from "./map-config"
@@ -376,6 +378,7 @@ export function CartographerMap({
   highlightCommunities,
   tourFocus,
 }: CartographerMapProps) {
+  const artifactCount = useArtifactCount()
   const containerRef = useRef<HTMLDivElement>(null)
   const sigmaRef = useRef<Sigma | null>(null)
   const onInspectRef = useRef(onInspect)
@@ -1604,14 +1607,11 @@ export function CartographerMap({
   if (!data || data.entities.length === 0) {
     return (
       <div className="flex h-full items-center justify-center p-12">
-        <div className="max-w-md rounded-xl border border-dashed border-border bg-card/40 p-8 text-center">
-          <h2 className="text-lg font-semibold text-foreground">No map data yet</h2>
-          <p className="mt-2 text-sm text-muted-foreground">
-            The Cartographer map computes after your first ingestion. Ingest a
-            document and the layout recomputes within a few minutes — or run
-            &ldquo;Graph Map compute&rdquo; from Settings → Diagnostics → Scheduled Jobs.
-          </p>
-        </div>
+        <SubjectsNotComputed
+          artifactCount={artifactCount}
+          jobId={SUBJECT_COMPUTE_JOBS.graphMap}
+          pane={SUBJECT_PANES.graphMap}
+        />
       </div>
     )
   }

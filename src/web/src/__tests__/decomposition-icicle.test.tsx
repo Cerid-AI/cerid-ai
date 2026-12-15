@@ -16,10 +16,15 @@ import type { DecompositionPayload } from "@/lib/graph/cycle4-contracts"
 
 const mockFetchDecomposition = vi.fn()
 const mockFetchCommunityEntities = vi.fn()
+const mockFetchKnowledgeStats = vi.fn()
 
 vi.mock("@/lib/api/decomposition", () => ({
   fetchDecomposition: (...args: unknown[]) => mockFetchDecomposition(...args),
   fetchCommunityEntities: (...args: unknown[]) => mockFetchCommunityEntities(...args),
+}))
+
+vi.mock("@/lib/api/knowledge-stats", () => ({
+  fetchKnowledgeStats: (...args: unknown[]) => mockFetchKnowledgeStats(...args),
 }))
 
 // ---------------------------------------------------------------------------
@@ -101,6 +106,7 @@ function createWrapper() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mockFetchKnowledgeStats.mockResolvedValue({ nodes: { artifacts: 0 } })
 })
 
 // ---------------------------------------------------------------------------
@@ -153,14 +159,14 @@ describe("DecompositionIcicle — empty KB state", () => {
     mockFetchDecomposition.mockResolvedValue(EMPTY_KB_PAYLOAD)
     render(<DecompositionIcicle />, { wrapper: createWrapper() })
     await waitFor(() => {
-      expect(screen.getByText(/Knowledge backbone not derived yet/i)).toBeInTheDocument()
+      expect(screen.getByText("Nothing ingested yet")).toBeInTheDocument()
     })
   })
 
   it("empty KB state is axe-clean", async () => {
     mockFetchDecomposition.mockResolvedValue(EMPTY_KB_PAYLOAD)
     const { container } = render(<DecompositionIcicle />, { wrapper: createWrapper() })
-    await waitFor(() => screen.getByText(/Knowledge backbone/i))
+    await waitFor(() => screen.getByText("Nothing ingested yet"))
     expect(await axe(container)).toHaveNoViolations()
   })
 })
@@ -192,13 +198,15 @@ describe("DecompositionIcicle — success state", () => {
 // ---------------------------------------------------------------------------
 
 describe("DecompositionIcicle — A3 no-communities degradation", () => {
+  beforeEach(() => {
+    mockFetchKnowledgeStats.mockResolvedValue({ nodes: { artifacts: 8 } })
+  })
+
   it("shows honest notice when communities have not been computed", async () => {
     mockFetchDecomposition.mockResolvedValue(NO_COMMUNITIES_PAYLOAD)
     render(<DecompositionIcicle />, { wrapper: createWrapper() })
     await waitFor(() => {
-      expect(
-        screen.getByText(/Clusters appear after the nightly analysis runs/i),
-      ).toBeInTheDocument()
+      expect(screen.getByText(/Clusters has not been computed yet/i)).toBeInTheDocument()
     })
   })
 
@@ -210,14 +218,14 @@ describe("DecompositionIcicle — A3 no-communities degradation", () => {
     fireEvent.click(screen.getByTestId("domain-row-research"))
     // Should NOT find L1 community rows
     expect(screen.queryByTestId(/^l1-row-/)).toBeNull()
-    // Should find the nightly analysis notice inside the expanded domain
-    expect(screen.getAllByText(/Clusters appear after the nightly analysis runs/i)).toHaveLength(2)
+    // Banner plus the expanded domain both use the shared notice.
+    expect(screen.getAllByText(/Clusters has not been computed yet/i)).toHaveLength(2)
   })
 
   it("degraded state is axe-clean", async () => {
     mockFetchDecomposition.mockResolvedValue(NO_COMMUNITIES_PAYLOAD)
     const { container } = render(<DecompositionIcicle />, { wrapper: createWrapper() })
-    await waitFor(() => screen.getByText(/Clusters appear/i))
+    await waitFor(() => screen.getByText(/Clusters has not been computed yet/i))
     expect(await axe(container)).toHaveNoViolations()
   })
 })

@@ -209,6 +209,9 @@ def _neo4j_holding(content_hash: str) -> MagicMock:
         hashes = params.get("hashes") or []
         hit = {"id": "old-pdf", "filename": "figures.pdf", "domain": "general"}
         result.single.return_value = hit if content_hash in hashes else None
+        if "SET a.writers" in query:
+            # The writer record lands on the held node and reads it back.
+            result.single.return_value = {"id": params.get("artifact_id")}
         return result
 
     session.run.side_effect = run

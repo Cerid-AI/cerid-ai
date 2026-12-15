@@ -43,6 +43,7 @@ import pytest
 pytestmark = pytest.mark.benchmark_slo
 
 MCP_URL = os.getenv("CERID_MCP_URL", "http://localhost:8888")  # env-capture-allowed: benchmark target URL — set once per CI run
+SLO_CLOUD_MODEL = os.getenv("CERID_SLO_CLOUD_MODEL", "openai/gpt-4o-mini")  # env-capture-allowed: benchmark cloud model — set once per CI run
 
 
 def _auth_headers() -> dict[str, str]:
@@ -120,9 +121,13 @@ _TTFT_BUDGET_S = 2.0
 def _chat_stream_ttft(model: str) -> float:
     """Seconds from request send to the first generated token of ``model``.
 
-    The ``cerid_meta`` frame that precedes the first token is not a token.
+    The clock starts as the request is sent and stops on the first line
+    that carries model text. The ``cerid_meta`` frame that precedes that
+    line is not a token. An error frame fails at once and names that
+    error; a stream that ends with no model text fails and lists the
+    frames it carried. A non-2xx status fails and names the status and body.
     """
-    from tests.helpers.chat_ttft import sse_data_is_generated_token
+    from tests.helpers.chat_ttft import first_generated_token_line
 
     payload = {
         "model": model,
@@ -130,24 +135,30 @@ def _chat_stream_ttft(model: str) -> float:
         "stream": True,
         "max_tokens": 10,
     }
-    start = time.perf_counter()
     with httpx.Client(headers=_auth_headers(), base_url=MCP_URL, timeout=10.0) as client:
+        start = time.perf_counter()
         with client.stream(
             "POST",
             "/chat/stream",
             json=payload,
             headers={"X-Client-ID": "slo-harness", "Content-Type": "application/json"},
         ) as response:
-            for line in response.iter_lines():
-                if sse_data_is_generated_token(line):
-                    return time.perf_counter() - start
-    raise RuntimeError(f"No generated token received from {model}")
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                body = response.read().decode("utf-8", errors="replace")
+                raise AssertionError(f"HTTP {response.status_code} from /chat/stream: {body}") from exc
+            first_generated_token_line(response.iter_lines())
+            return time.perf_counter() - start
 
 
 @pytest.mark.benchmark(group="chat_stream_ttft", min_rounds=3, disable_gc=True)
 def test_chat_stream_ttft_under_2s(benchmark):
-    """R5-1 STRICT: /chat/stream Time-To-First-Token under 2 s p95 (cloud model)."""
-    benchmark.pedantic(lambda: _chat_stream_ttft("openai/gpt-4o-mini"), rounds=3, iterations=1, warmup_rounds=0)
+    """R5-1 STRICT: /chat/stream Time-To-First-Token under 2 s p95 (cloud model).
+
+    The model is ``CERID_SLO_CLOUD_MODEL`` (default ``openai/gpt-4o-mini``).
+    """
+    benchmark.pedantic(lambda: _chat_stream_ttft(SLO_CLOUD_MODEL), rounds=3, iterations=1, warmup_rounds=0)
     assert benchmark.stats.stats.max < _TTFT_BUDGET_S, (
         f"chat/stream TTFT exceeded {_TTFT_BUDGET_S:g}s SLO: max={benchmark.stats.stats.max:.2f}s"
     )

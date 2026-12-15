@@ -18,6 +18,7 @@ import { useQueryClient } from "@tanstack/react-query"
 import { fetchKnowledgePackRegistry, type KnowledgePackSummary } from "@/lib/api/knowledge-packs"
 import { startPackInstall } from "@/lib/api/setup"
 import { logSwallowedError } from "@/lib/log-swallowed"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 
 // ---------------------------------------------------------------------------
 // Registry install-state flags
@@ -149,7 +150,7 @@ export function useWizardPackInstall(
         // so one invalidation covers them all, plus the artifact lists the
         // install just grew.
         queryClient.invalidateQueries({ queryKey: ["knowledge-packs"] })
-        queryClient.invalidateQueries({ queryKey: ["artifacts"] })
+        invalidateKnowledgeCounts(queryClient)
         return { alreadyInstalled: start.status === "already_installed" }
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err))

@@ -81,8 +81,10 @@ describe("DesktopSetup", () => {
         // Realistic rows — an empty list renders no permissions at all, which
         // would make the mount assertion below pass for the wrong reason.
         getAll: vi.fn().mockResolvedValue([
+          { category: "microphone", status: "not-determined", required: false, description: "Mic" },
           { category: "calendar", status: "not-determined", required: false, description: "Events" },
           { category: "reminders", status: "not-determined", required: false, description: "Tasks" },
+          { category: "contacts", status: "not-determined", required: false, description: "People" },
           { category: "photos", status: "not-determined", required: false, description: "Library" },
           {
             category: "full-disk-access",
@@ -144,7 +146,9 @@ describe("DesktopSetup", () => {
     // The row test-ids PermissionsStep renders — a stable handle, unlike the
     // label text, which is split across elements.
     expect(await screen.findByTestId("permission-row-full-disk-access")).toBeInTheDocument()
-    expect(screen.getByTestId("permission-row-calendar")).toBeInTheDocument()
-    expect(screen.getByTestId("permission-row-photos")).toBeInTheDocument()
+    for (const c of ["microphone", "calendar", "reminders", "contacts", "photos"]) {
+      expect(screen.getByTestId(`permission-row-${c}`)).toBeInTheDocument()
+    }
+    expect(document.querySelectorAll('[data-testid^="permission-row-"]')).toHaveLength(6)
   })
 })

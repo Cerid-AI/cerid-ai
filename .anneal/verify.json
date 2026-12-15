@@ -1,0 +1,37 @@
+{
+  "suite": [
+    ".venv/bin/ruff check src/mcp/",
+    ".venv/bin/mypy src/mcp/",
+    "PYTHONPATH=src/mcp .venv/bin/pytest --ignore=src/mcp/tests/integration --ignore=src/mcp/tests/test_concurrency_rate_limits.py --ignore=src/mcp/tests/test_latency_slo.py -q -m \"not integration and not live_stack and not eval and not benchmark_slo and not preservation\"",
+    "(cd src/web && node_modules/.bin/vitest run)"
+  ],
+  "files": [
+    {
+      "under": "src/mcp/tests/",
+      "cwd": ".",
+      "run": "PYTHONPATH=src/mcp .venv/bin/pytest -m \"not integration and not live_stack and not eval and not benchmark_slo and not preservation\""
+    },
+    {
+      "under": "src/web/",
+      "cwd": "src/web",
+      "run": "node_modules/.bin/vitest run"
+    }
+  ],
+  "landedMain": [
+    "make ci-local",
+    "make drift-check"
+  ],
+  "landedMainProvision": [
+    ".venv",
+    "src/web/node_modules"
+  ],
+  "sourceRoots": [
+    "src/mcp/**",
+    "!src/mcp/tests/**",
+    "!src/mcp/**/conftest.py",
+    "src/web/src/**",
+    "!src/web/src/**/__tests__/**",
+    "!src/web/src/**/*.test.ts",
+    "!src/web/src/**/*.test.tsx"
+  ]
+}

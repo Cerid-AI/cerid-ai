@@ -19,7 +19,7 @@ import config
 from app.routers import agents
 from app.routers.agents import AgentQueryRequest
 from app.startup.domain_rehydration import merge_persisted_domains
-from utils.domain_privacy import owner_domains, sensitive_domains_opted_in, visible_domains
+from utils.domain_privacy import owner_domains, visible_domains
 
 QUERY = "which invoices are still waiting on the garden project"
 KB_ONLY = {"kb": True, "memory": False, "external": False}
@@ -186,9 +186,7 @@ async def test_an_unscoped_gui_query_still_reaches_every_owner_domain(
 ) -> None:
     result = await _ask(top_k=50, context_sources=KB_ONLY)
 
-    everything = visible_domains(
-        owner_domains(), include_sensitive=sensitive_domains_opted_in(),
-    )
+    everything = visible_domains(owner_domains())
     assert len(everything) > 2
     assert set(chroma.opened) == {config.collection_name(d) for d in everything}
     assert _domains_of(result) == set(everything)

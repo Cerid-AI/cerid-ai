@@ -161,7 +161,35 @@ def reembed(
         )
         return 4
 
-    target = chroma.get_or_create_collection(name=target_name)
+    # EMBEDDING_MODEL is only the in-process pin. With
+    # EMBEDDINGS_PROVIDER=quenchforge the daemon's QUENCHFORGE_EMBED_MODEL
+    # produces the vectors, so a target built under it would not be the
+    # --target-model the operator asked for, whatever the pin says.
+    from core.utils.embeddings import (
+        _same_vector_space,
+        get_embedding_function,
+        serving_embedding_model,
+    )
+
+    served = serving_embedding_model()
+    if not _same_vector_space(served, target_model):
+        logger.error(
+            "The model that will produce the vectors (%s) is not --target-model "
+            "(%s): EMBEDDINGS_PROVIDER=quenchforge serves QUENCHFORGE_EMBED_MODEL, "
+            "not EMBEDDING_MODEL. Align QUENCHFORGE_EMBED_MODEL with the target "
+            "(and restart) before re-running with --execute.",
+            served, target_model,
+        )
+        return 4
+
+    # The raw HttpClient above does not inject the configured embedder, so bind
+    # it here; otherwise Chroma embeds with its own default model and the target
+    # holds vectors from a space the stamp does not name.
+    embedder = get_embedding_function()
+    create_kwargs: dict[str, Any] = {"name": target_name}
+    if embedder is not None:
+        create_kwargs["embedding_function"] = embedder
+    target = chroma.get_or_create_collection(**create_kwargs)
     already_done = _existing_target_ids(target)
     if already_done:
         logger.info(

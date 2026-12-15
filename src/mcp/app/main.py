@@ -30,7 +30,10 @@ from app.middleware.auth import APIKeyMiddleware
 from app.middleware.origin_guard import OriginGuardMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_id import RequestIDMiddleware
+from app.middleware.sdk_client_credential import SdkClientCredentialMiddleware
 from app.middleware.tenant_context import TenantContextMiddleware
+from app.observability.estate_log import QUIET_PATHS, install_record_logging
+from app.observability.estate_metrics import router as estate_metrics_router
 from app.processor import ProcessorWorker, build_default_registry
 from app.processor import router as processor_router_module
 from app.routers import (
@@ -44,6 +47,7 @@ from app.routers import (
     brief_settings,
     briefs,
     chat,
+    client_errors,
     connectors,
     contradictions,
     digest,
@@ -92,20 +96,15 @@ from app.routers import (
 )
 from app.scheduler import start_scheduler, stop_scheduler
 from config.features import CERID_MULTI_USER
+from core.telemetry_kit.estate_telemetry import CorrelationMiddleware
 from core.utils.swallowed import log_swallowed_error
 from core.utils.version import get_version
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(request_id)s - %(levelname)s - %(message)s",
-)
-# Attach the request-id filter to every handler so the %(request_id)s
-# placeholder always resolves — including for startup / background-task
-# logs where no request context exists (will render as "-").
-from app.observability.request_id_filter import RequestIdFilter  # noqa: I001
-_rid_filter = RequestIdFilter()
-for _handler in logging.getLogger().handlers:
-    _handler.addFilter(_rid_filter)
+# JSON records via the vendored kit's formatter, including uvicorn access.
+# RequestIdFilter stays in app.observability for the old text format and stays
+# off this handler: its "-" placeholder would be emitted as request_id and
+# would hide the id bound from the request headers.
+install_record_logging()
 # APScheduler logs a "Running job" + "Job ... executed successfully" pair at
 # INFO for every execution of all 27 jobs. On 2026-08-27 that was 4,871 lines —
 # and the app already records every job's real outcome itself via
@@ -504,6 +503,9 @@ async def lifespan(app: FastAPI):
     signal.signal(signal.SIGINT, _signal_handler)
     logger.info("Signal handlers installed (SIGTERM/SIGINT)")
 
+    from utils.encryption import warn_if_key_missing
+    warn_if_key_missing()
+
     # Startup infra connectivity check — detects Docker network splits early.
     # Warns and continues in degraded mode on persistent failure rather than
     # crashing, so the /health endpoint remains reachable for diagnosis.
@@ -573,6 +575,10 @@ async def lifespan(app: FastAPI):
     # The JWT check now runs BEFORE ensure_default_tenant rather than after, so
     # a misconfigured boot refuses before it writes anything.
     import config as _cfg
+    from core.privacy.store import span_key_refusal
+    _span_refusal = span_key_refusal()
+    if _span_refusal:
+        raise RuntimeError(_span_refusal)
     if _cfg.CERID_MULTI_USER:
         # Experimental gate: F2 (localStorage tokens) + F3 (missing
         # tenant filter on get_artifact Cypher) must close before
@@ -1053,13 +1059,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log_swallowed_error("app.main.model_registry_validate", e)
 
-    # Pre-warm embedding model (ONNX inference session)
+    # Pre-warm the embedder. When the primary is the host model server, wait
+    # out a cold load before this call can count as an ONNX fallback. The
+    # vector-space probe below embeds too, and it runs only after this returns.
     try:
-        from core.utils.embeddings import get_embedding_function
+        from core.utils.embeddings import get_embedding_function, warm_primary_embedder
         ef = get_embedding_function()
         if ef:
-            await asyncio.get_running_loop().run_in_executor(None, ef, ["warmup"])
-            logger.info("Embedding ONNX model pre-warmed")
+            await asyncio.get_running_loop().run_in_executor(None, warm_primary_embedder, ef)
+            logger.info("Embedding model pre-warmed")
     except Exception as e:
         log_swallowed_error("app.main.prewarm_embedding_model", e)
 
@@ -1097,6 +1105,29 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_migrate_chunk_ids())
     except Exception as e:
         log_swallowed_error("app.main.chunk_id_migration_start", e)
+
+    # Text stored unmasked while the span store had no keys: mask it now that
+    # it may, then run the derived passes that waited for it.
+    try:
+        from app.deps import get_chroma as _get_chroma
+        from app.deps import get_neo4j as _get_neo4j
+        from app.services.span_rewrite import release_held_enrichment
+
+        async def _release_held_enrichment() -> None:
+            try:
+                from app.services.span_rewrite import classify_owner
+                from core.privacy.store import get_span_store, migrate_bare_owner_keys
+
+                await asyncio.to_thread(
+                    migrate_bare_owner_keys, get_span_store(), classify_owner(_get_neo4j(), _cfg.SYNC_DIR),
+                )
+                await asyncio.to_thread(release_held_enrichment, _get_chroma(), _get_neo4j())
+            except Exception as exc:  # noqa: BLE001 — the rows stay held and the next boot retries
+                log_swallowed_error("app.main.release_held_enrichment", exc)
+
+        asyncio.create_task(_release_held_enrichment())
+    except Exception as e:
+        log_swallowed_error("app.main.release_held_enrichment_start", e)
 
     # Job records written before phase 6 carry the words they work on; move
     # them under their conversation, where a forget reaches them (spec §6.5).
@@ -1424,13 +1455,22 @@ app.add_middleware(
     # from JS unless explicitly exposed.
     expose_headers=["X-Total-Count", "X-Has-More"],
 )
-# 2. Metrics collection (added second — records latency/throughput, non-blocking)
+# 2. Metrics, then the suite counter outside it. The counter runs after the
+#    key and the rate limiter, both of which reject before call_next, so a
+#    refused request is not counted. It runs before metrics.
 from app.middleware.metrics import MetricsMiddleware  # noqa: E402
+from app.middleware.suite_spine import SuiteSpineMiddleware  # noqa: E402
 
 app.add_middleware(MetricsMiddleware)
+app.add_middleware(SuiteSpineMiddleware)
 # 3. Rate limiting (added third)
 app.add_middleware(RateLimitMiddleware)
-# 4. API key auth (rejects unauthenticated before rate check)
+# 3b. Opt-in per-client credential for /sdk/v1. Added after the rate limiter
+#     and before the API-key check, so a missing shared key is still 401
+#     before X-Client-Key is read, and a refused client claim does not spend
+#     the rate budget. Entries that omit sdk_credential_env are not checked.
+app.add_middleware(SdkClientCredentialMiddleware)
+# 4. API key auth (rejects unauthenticated before the client-credential check and the rate check)
 app.add_middleware(APIKeyMiddleware)
 # 5. Tenant context (sets tenant_id/user_id contextvars from request.state for
 #    downstream code). Registered BEFORE the JWT layer so it runs AFTER it:
@@ -1447,8 +1487,16 @@ if CERID_MULTI_USER:
 #    another site would otherwise arrive authenticated. Also ahead of the rate
 #    limiter, so a hostile page cannot spend the GUI's budget.
 app.add_middleware(OriginGuardMiddleware)
-# 8. Request ID (added last, runs first — sets X-Request-ID for all subsequent middleware)
+# 8. Request ID (sets X-Request-ID for all subsequent middleware).
 app.add_middleware(RequestIDMiddleware)
+# 9. Estate correlation. Added last so it runs first: the bind is still active
+# when uvicorn writes the access line from the outer send. Health polls stay
+# at debug, matching the telemetry standard.
+app.add_middleware(
+    CorrelationMiddleware,
+    logger=logging.getLogger("ai-companion.http"),
+    quiet_paths=QUIET_PATHS,
+)
 
 # Register routers at root. The legacy `/api/v1/*` dual mount was retired
 # (Task 16): it double-registered every route (185 duplicates in openapi.json)
@@ -1458,6 +1506,7 @@ app.add_middleware(RequestIDMiddleware)
 # are registered separately below.
 _api_routers = [
     health.router,
+    estate_metrics_router,
     query.router,
     ingestion.router,
     artifacts.router,
@@ -1499,6 +1548,10 @@ app.include_router(models.router)
 
 # Observability dashboard API (real-time metrics, health score, cost, quality)
 app.include_router(observability.router)
+
+# Browser errors when VITE_SENTRY_DSN_WEB is empty. The SPA posts through
+# /api/mcp/client-errors; this process only logs the capped record.
+app.include_router(client_errors.router)
 
 # Background processor control API (queue status, pause/resume, recent jobs)
 app.include_router(processor_router_module)
@@ -1598,6 +1651,9 @@ app.include_router(ollama_proxy.router)
 
 # SDK router — stable external contract (manages its own /sdk/v1/ prefix)
 app.include_router(sdk.router)
+from app.routers import suite_spine as suite_spine_router  # noqa: E402
+
+app.include_router(suite_spine_router.router)
 
 # Per-claim user feedback (Phase R.1) — additive endpoint under /sdk/v1/
 app.include_router(feedback.router)

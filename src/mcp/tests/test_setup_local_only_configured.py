@@ -38,7 +38,8 @@ def test_nothing_set_is_not_configured(env) -> None:
 
 
 def test_a_cloud_key_alone_is_configured(env) -> None:
-    env(**{setup._REQUIRED_KEYS[0]: "placeholder"})
+    # Built at runtime: a short stub is not a usable key.
+    env(**{setup._REQUIRED_KEYS[0]: "sk-or-v1-" + ("a" * 48)})  # pragma: allowlist secret
     assert setup._is_configured() is True
     assert setup._missing_keys() == []
 

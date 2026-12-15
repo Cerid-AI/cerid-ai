@@ -4,10 +4,26 @@ Versioned independently of the Cerid AI product. `SDK_PROTOCOL_VERSION`
 tracks the `/sdk/v1/` wire contract; the package version tracks this
 client's release cadence.
 
+## [0.4.0] — Unreleased — protocol 1.7.0
+
+### Added
+
+- `clientKey` (sent as `X-Client-Key` on every request) and `operatorKey` (sent as `X-Operator-Key` on `spans.unmask` only) client options.
+- `SpanKind` drops `account` (account numbers are ordinary, 2026-12-08) and adds `pin` (token `[pin]`). ssn, tax-id, identity and card tokens always carry the last four.
+- `client.spans.registryAdd(kind, value)`, `registryRemove(kind, value)` and `registryList()`: the operator's personal-data entry into the span registry (ssn, tax-id, identity, card, dob, pin; account is refused). The value is hashed server-side and never stored or echoed. Needs `span_registry_write` and the `operatorKey`.
+- `client.spans.mask(texts)`: up to 32 texts masked in prompt form (`[kind ••••1234]`); nothing stored, each call audited by counts. Needs the `span_mask` grant. 503 means the span registry is unusable, 422 enumeration-shaped input, 429 a candidate cap.
+- `client.spans`: `stats()`, `candidates({ limit })`, `settle({ candidate_id, verdict, by, reason })` and `unmask(spanIds, reason)` for protected key-PII spans. Unmask needs the `unmask_spans` grant and the operator key; the server audits the client, the ids and the reason.
+- `client.hub`: `artifacts({ domain, limit, offset })` (held to the caller's read domains), `briefs(kind, limit)`, `automations()`, `customAgents()`, `workflows()` and `activityStream()` (raw SSE response), each under the caller's `hub_reads` grant.
+- `client.conversations`: `write(conversation)` stores a client's own conversation turns (masked server-side; needs `conversation_write`) and `get(id)` reads one back with the sources the caller may read.
+- `metadata_filter` on `QueryRequest`, and a `QuerySource` type: web rows carry `source_type: "external"`, `source_url`, `fetched_at` and `published_at`; documents stamped at ingest carry `repo_sig`, `importance` and `ts`.
+
+These routes exist on estate (internal) deployments; a public server answers 404.
+
 ## [0.3.0] — Unreleased — protocol 1.5.0
 
 ### Added
 
+- `embedding_vector_space` on the health response: the server's verdict on whether the serving embedder reproduces each collection's stored vectors (`status`, `checked_at`, counts, and `mismatched` and `collections` reports by collection name).
 - `as_of` on `QueryRequest`, `SearchRequest` and `MemoryRecallRequest`: an ISO date or datetime returns the version of each memory and document in force then. Without it only current versions come back, and a result with earlier versions carries `history` (up to three `{value, valid_from, valid_to}`, newest first).
 - Forgetting with a confirmation step: `kb.forgetPreview(subjects, { mode })` and `kb.forgetExecute(confirmToken)`.
   A preview names what would be removed (documents, passages) and returns a

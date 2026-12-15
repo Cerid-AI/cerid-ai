@@ -88,8 +88,8 @@ export const queryClient = new QueryClient({
         mutationKey: mutation.options.mutationKey ?? [],
         fullMessage,
       })
-      // Phase PT6 — Frontend Sentry integration. No-ops when Sentry
-      // isn't initialized (dev / missing DSN). See lib/sentry.ts.
+      // Phase PT6 — Sentry when a DSN is set; otherwise the local
+      // /client-errors log in a production build. See lib/sentry.ts.
       captureException(err, {
         mutationKey: mutation.options.mutationKey ?? [],
         fullMessage,

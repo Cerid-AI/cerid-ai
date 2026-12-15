@@ -28,7 +28,11 @@ Task 2 (historical data cannot be backfilled), but NLI load failure *is*
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
+import threading
+from dataclasses import dataclass
 from typing import Any
 
 from app.deps import get_chroma, get_neo4j, get_redis
@@ -80,19 +84,151 @@ def _collection_count(c: Any) -> int:
         return 0
 
 
-def _probe_chroma(chroma: Any) -> dict[str, Any]:
+# Feature flag → the domain its verified writer actually fills. An empty
+# collection is a gap only when one of these flags is entitled, or a connected
+# :Source names the domain. Taxonomy domains with neither (strategy, marketing,
+# …) are created eagerly at boot and staying empty is normal.
+#
+# The domain is the writer's target, not the feature's name. In particular
+# apple_calendar_eventkit's desktop connector writes ``projects`` (not
+# ``meetings``); meeting audio lands in ``meetings`` through meeting_diarization.
+_WRITER_FEATURE_DOMAINS: dict[str, str] = {
+    "inbox_triage": "inbox",
+    "meeting_diarization": "meetings",
+    "daily_digest": "digests",
+    "gmail_connector": "mail",
+    "outlook_connector": "mail",
+    "apple_mail_reader": "mail",
+    "apple_notes_reader": "notes",
+    "imessage_reader": "messages",
+    "apple_photos_reader": "personal",
+    "reminders_eventkit": "tasks",
+    "apple_calendar_eventkit": "projects",
+}
+
+# Connected sources only. ``create_source`` stores the target inside the JSON
+# ``config`` property and does not set a top-level ``s.domain``. Status is
+# returned so a paused / needs_auth row can be dropped in Python — the probe
+# must not iterate a driver result (a MagicMock result iterates forever).
+_SOURCE_DOMAIN_CYPHER = """
+MATCH (s:Source)
+RETURN s.domain AS domain, s.config AS config, s.status AS status
+"""
+
+
+def _domain_slug(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    slug = value.strip().lower().replace(" ", "_")
+    return slug or None
+
+
+def _config_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _domains_expected_from_features() -> set[str]:
+    """Domains an entitled writer is supposed to fill.
+
+    Uses the feature entitlement, not the operator automation toggle: an
+    entitled inbox that has not triaged yet is still a gap. A broken features
+    import contributes nothing rather than failing the chroma probe.
+    """
+    try:
+        from config.features import is_feature_enabled
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("app.startup.invariants.expected_features", exc)
+        return set()
+    found: set[str] = set()
+    for flag, domain in _WRITER_FEATURE_DOMAINS.items():
+        try:
+            enabled = bool(is_feature_enabled(flag))
+        except Exception as exc:
+            from core.utils.swallowed import log_swallowed_error
+            log_swallowed_error("app.startup.invariants.expected_features", exc)
+            continue
+        if enabled:
+            found.add(domain)
+    return found
+
+
+def _source_row_domains(row: dict[str, Any]) -> set[str]:
+    """Domains one connected source is configured to write."""
+    status = row.get("status")
+    if isinstance(status, str) and status not in ("", "connected"):
+        return set()
+    if status is not None and not isinstance(status, str):
+        return set()
+    cfg = _config_dict(row.get("config"))
+    slugs = {
+        slug
+        for slug in (
+            _domain_slug(cfg.get("domain")),
+            _domain_slug(cfg.get("domain_override")),
+            _domain_slug(row.get("domain")),
+        )
+        if slug
+    }
+    return slugs
+
+
+def _domains_expected_from_sources(neo4j: Any) -> set[str]:
+    """Domains named by a connected :Source. No driver → no source domains.
+
+    ``result.data()`` must be a real list of dicts. Anything else (including a
+    MagicMock, whose ``data()`` is itself a mock) is treated as "no sources"
+    so a unit driver cannot hang the probe or invent domains.
+    """
+    if neo4j is None:
+        return set()
+    try:
+        with neo4j.session() as session:
+            result = session.run(_SOURCE_DOMAIN_CYPHER)
+            rows = result.data() if callable(getattr(result, "data", None)) else None
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("app.startup.invariants.expected_sources", exc)
+        return set()
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, (list, tuple)):
+        return set()
+    found: set[str] = set()
+    for row in rows:
+        if isinstance(row, dict):
+            found |= _source_row_domains(row)
+    return found
+
+
+def _expected_collection_names(neo4j: Any) -> set[str]:
+    """Built-in collection names that should hold data on this host."""
+    import config
+
+    live = set(config.DOMAINS)
+    slugs = _domains_expected_from_features() | _domains_expected_from_sources(neo4j)
+    return {config.collection_name(d) for d in slugs if d in live}
+
+
+def _probe_chroma(chroma: Any, neo4j: Any = None) -> dict[str, Any]:
     """Probe Chroma collections for dashboards.
 
-    ``collections_empty`` is scoped to **built-in domain** collections — an
-    empty built-in surface is a real data-gap signal. Custom/client collections
-    (external clients ingesting to their own domain names) are listed separately
-    in ``custom_collections`` so a freshly-created, not-yet-ingested client
-    domain does not read as a built-in gap or trip false alerts. (P5)
+    ``collections_empty`` lists built-in domain collections that exist, are
+    empty, AND are expected to hold data: an entitled writer feature targets
+    the domain, or a connected :Source names it. Eagerly created taxonomy
+    collections with no feature and no source are not a gap. Custom/client
+    collections stay in ``custom_collections`` either way. (P5)
     """
     import config
-    from config import DOMAINS
 
-    builtin_cols = {config.collection_name(d) for d in DOMAINS}
+    builtin_cols = {config.collection_name(d) for d in config.DOMAINS}
+    expected = _expected_collection_names(neo4j)
     empty: list[str] = []
     custom: list[str] = []
     cols = chroma.list_collections()
@@ -103,7 +239,7 @@ def _probe_chroma(chroma: Any) -> dict[str, Any]:
         if name not in builtin_cols:
             custom.append(name)
             continue
-        if _collection_count(c) == 0:
+        if _collection_count(c) == 0 and name in expected:
             empty.append(name)
     return {"collections_empty": empty, "custom_collections": custom}
 
@@ -124,10 +260,12 @@ def _probe_neo4j(neo4j: Any) -> dict[str, Any]:
 
 # Fact-orphan invariant (bi-temporal :Fact layer, m0004/m0006): every
 # :Fact must have an inbound (:Entity)-[:HAS_FACT]-> edge. Mirrors the
-# m0002/VerificationReport orphan gate above. No writer exists yet
-# (schema-only through m0006), so this reads 0 until the Phase C writer
-# lands — a non-zero count thereafter is a true writer regression, same
-# semantics as verification_report_orphans.
+# m0002/VerificationReport orphan gate above. The Phase C writer
+# (app.db.neo4j.facts.write_facts) MERGEs the node and the edge together.
+# A non-zero count is a leftover from an entity delete/merge or an import
+# that used to drop HAS_FACT, not a hard failure: live graphs already hold
+# orphans, so this stays out of healthy_invariants and is reported as
+# invariant_warnings instead.
 _FACT_ORPHAN_CYPHER = """
 MATCH (f:Fact)
 WHERE NOT (f)<-[:HAS_FACT]-()
@@ -373,6 +511,13 @@ def run_startup_dim_check() -> list[dict[str, Any]]:
 # -0.05 to 0.03. Same width, orthogonal spaces — which is why the dim check
 # above cannot see a provider flip. 0.9 sits far from both.
 _VECTOR_SPACE_MIN_SELF_SIM = 0.9
+# A layout chunk re-embedded from its stored source header, instead of the
+# title and body it was actually embedded from, scores 0.72-0.78 with the same
+# model (finding fnd-53d7875f). That band is the false "degraded". A different
+# model still scores about 0 on every string, so a pre-change row whose title
+# is not recoverable is out of space only below this cutoff and unverifiable
+# in the gap. It does not apply when the embedded text is known exactly.
+_PRECHANGE_DRIFT_MAX = 0.5
 # Measured 2026-10-06 on the Studio: the leading three chunks of ``coding`` were
 # in-space while 984 of its 3,744 (26%) were not, and the probe said ok. Twelve
 # chunks at evenly spaced offsets see a minority of that size; a collection
@@ -382,6 +527,12 @@ _VECTOR_SPACE_SAMPLE = 12
 _VECTOR_SPACE_MAX_OUT_FRACTION = 0.1
 
 _vector_space_snapshot: dict[str, Any] = {"status": "pending"}
+# One Sentry event per streak of mismatch. The refresh loop re-probes every
+# tick, and boot races the loop's first tick, so the mark is taken under the
+# lock before the capture. An ok verdict clears it; unverified does not,
+# because a down embedder is not evidence the index healed.
+_vector_space_mismatch_alerted = False
+_vector_space_alert_lock = threading.Lock()
 
 
 def _cosine(a: Any, b: Any) -> float:
@@ -400,12 +551,213 @@ def in_serving_space(stored: Any, fresh: Any) -> bool:
     return _cosine(stored, fresh) >= _VECTOR_SPACE_MIN_SELF_SIM
 
 
-def _sample_stored_chunks(collection: Any, sample: int) -> list[tuple[str, Any]]:
-    """Up to ``sample`` (document, embedding) pairs at evenly spaced offsets, so
-    a minority re-embedded by another model anywhere in the collection is as
-    likely to be seen as one at the head. A collection no larger than the
-    sample is read whole."""
-    include = ["documents", "embeddings"]
+# Written by ingest onto every layout chunk. ``embed_form`` is ``body`` or
+# ``title_body``; ``embed_title`` is present only when a title was prepended.
+# Rows from before this marker have neither key.
+EMBED_FORM = "embed_form"
+EMBED_TITLE = "embed_title"
+EMBED_FORM_BODY = "body"
+EMBED_FORM_TITLE = "title_body"
+
+# The line ``make_context_header`` writes, then the blank line ``_with_header``
+# adds. The same shape ``core.retrieval.chunk_ids`` strips before hashing.
+_STORED_HEADER = re.compile(r"\A(?:Source|Domain|Category): [^\n]*\n\n")
+
+# element_type values a pre_chunked ingest stores. WikilinkEdge and
+# EmailThreadEdge never reach Chroma.
+_LAYOUT_ELEMENT_TYPES = frozenset({
+    "Title", "NarrativeText", "ListItem", "Table", "Footer", "Header",
+    "PageBreak", "MarkdownSection", "XLSXRow", "CSVRow", "EmailHeader",
+    "EmailBody", "CodeFunction", "CodeClass", "CodeImport", "Image", "Other",
+})
+# Parsers that never supply a frontmatter title or an h1. Their embed text is
+# the body alone, so a miss is a real space mismatch. MarkdownSection, and a
+# docx Table that sits under a heading, can belong to a titled document.
+_BODY_ONLY_ELEMENT_TYPES = frozenset({
+    "Title", "NarrativeText", "ListItem", "Footer", "Header", "PageBreak",
+    "Image", "XLSXRow", "CSVRow", "EmailHeader", "EmailBody",
+    "CodeFunction", "CodeClass", "CodeImport", "Other",
+})
+_FIRST_CHUNK_INDEX = 0
+_DOCX_SUFFIX = ".docx"
+_PDF_SUFFIX = ".pdf"
+
+_IN_SPACE = "in_space"
+_OUT_OF_SPACE = "out_of_space"
+_UNVERIFIABLE = "unverifiable"
+
+
+def layout_embed_meta(title: str) -> dict[str, str]:
+    """Metadata recording the text a layout chunk was embedded from.
+
+    The stored document keeps its source header. The vector was computed from
+    the title and the body when ``title`` is non-empty, and from the body
+    alone otherwise. An empty title omits ``embed_title`` so the value is
+    never an empty string.
+    """
+    if title:
+        return {EMBED_FORM: EMBED_FORM_TITLE, EMBED_TITLE: title}
+    return {EMBED_FORM: EMBED_FORM_BODY}
+
+
+@dataclass(frozen=True)
+class SpaceCheck:
+    """Strings to re-embed, and whether a miss is decisive.
+
+    ``exact`` means ``candidates`` is the text the chunk was embedded from.
+    A pre-change layout row whose title is not on the chunk is not exact: a
+    hit still proves it is in space, and a score in the same-model wrong-text
+    band is unverifiable rather than a mismatch.
+    """
+
+    candidates: tuple[str, ...]
+    exact: bool
+
+
+def _layout_body(document: str) -> str:
+    return _STORED_HEADER.sub("", document, count=1)
+
+
+def _titled(title: str, body: str) -> str:
+    return f"{title}\n\n{body}" if title else body
+
+
+def _json_value(value: Any) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _as_mapping(value: Any) -> dict[str, Any] | None:
+    parsed = _json_value(value)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _cleaned_title(raw: Any) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        return ""
+    # Lazy: the probe must not import the ingest service at module load.
+    from app.services.ingestion import _clean_title
+
+    return _clean_title(str(raw))
+
+
+def _h1(meta: dict[str, Any]) -> str:
+    headers = _as_mapping(meta.get("headers")) or {}
+    return _cleaned_title(headers.get("h1"))
+
+
+def _filename_suffix(meta: dict[str, Any]) -> str:
+    name = str(meta.get("filename") or "")
+    dot = name.rfind(".")
+    return name[dot:].lower() if dot >= 0 else ""
+
+
+def _embedded_as_body_only(meta: dict[str, Any]) -> bool:
+    """True when this pre-change row cannot have been embedded with a title."""
+    element = meta.get("element_type")
+    if element in _BODY_ONLY_ELEMENT_TYPES:
+        return True
+    if element != "Table":
+        return False
+    if _filename_suffix(meta) == _PDF_SUFFIX:
+        return True
+    heading = _json_value(meta.get("heading_path"))
+    has_heading = isinstance(heading, list) and bool(heading)
+    return "page_num" in meta and not has_heading
+
+
+def _marked_layout_text(document: str, meta: dict[str, Any]) -> str | None:
+    form = meta.get(EMBED_FORM)
+    title = meta.get(EMBED_TITLE)
+    has_title = isinstance(title, str) and bool(title)
+    if form not in (EMBED_FORM_BODY, EMBED_FORM_TITLE) and not has_title:
+        return None
+    body = _layout_body(document)
+    if form == EMBED_FORM_BODY:
+        return body
+    if isinstance(title, str) and title:
+        return _titled(title, body)
+    # ``title_body`` with the title itself missing: do not guess the body.
+    return None
+
+
+def _prechange_layout_check(document: str, meta: dict[str, Any]) -> SpaceCheck:
+    body = _layout_body(document)
+    if _embedded_as_body_only(meta):
+        return SpaceCheck((body,), exact=True)
+
+    frontmatter = _as_mapping(meta.get("frontmatter_json")) if "frontmatter_json" in meta else None
+    if frontmatter is not None:
+        title = _cleaned_title(frontmatter.get("title"))
+        if title:
+            return SpaceCheck((_titled(title, body),), exact=True)
+
+    h1 = _h1(meta)
+    # Docx has no frontmatter. The first section's h1 is the document title.
+    if (
+        _filename_suffix(meta) == _DOCX_SUFFIX
+        and meta.get("element_type") == "MarkdownSection"
+        and meta.get("chunk_index") == _FIRST_CHUNK_INDEX
+        and h1
+        and frontmatter is None
+    ):
+        return SpaceCheck((_titled(h1, body),), exact=True)
+
+    candidates = [body]
+    if h1:
+        titled = _titled(h1, body)
+        if titled not in candidates:
+            candidates.append(titled)
+    return SpaceCheck(tuple(candidates), exact=False)
+
+
+def texts_for_space_check(document: str, metadata: Any) -> SpaceCheck:
+    """The string or strings to re-embed when judging one stored chunk.
+
+    A token chunk was embedded from its stored document. A layout chunk was
+    embedded from its title and body, or the body alone, and the stored
+    document wears a source header in front of that body.
+    """
+    meta = metadata if isinstance(metadata, dict) else {}
+    marked = _marked_layout_text(document, meta)
+    if marked is not None:
+        return SpaceCheck((marked,), exact=True)
+    if meta.get("element_type") not in _LAYOUT_ELEMENT_TYPES:
+        return SpaceCheck((document,), exact=True)
+    return _prechange_layout_check(document, meta)
+
+
+def judge_vector_space(stored: Any, fresh: list[Any], *, exact: bool) -> tuple[str, float | None]:
+    """Classify one stored vector against the vectors of its candidate texts.
+
+    Returns ``(verdict, best_similarity)``. ``verdict`` is ``in_space``,
+    ``out_of_space`` or ``unverifiable``. An exact row with no vector to
+    compare is out of space, matching the restamp check's old rule. An
+    inexact pre-change row in that position is unverifiable: a missing vector
+    is not evidence of another model.
+    """
+    if stored is None or not fresh or any(vector is None for vector in fresh):
+        return (_OUT_OF_SPACE if exact else _UNVERIFIABLE), None
+    best = max(_cosine(stored, vector) for vector in fresh)
+    if best >= _VECTOR_SPACE_MIN_SELF_SIM:
+        return _IN_SPACE, best
+    if exact or best < _PRECHANGE_DRIFT_MAX:
+        return _OUT_OF_SPACE, best
+    return _UNVERIFIABLE, best
+
+
+def _sample_stored_chunks(collection: Any, sample: int) -> list[tuple[str, Any, dict[str, Any]]]:
+    """Up to ``sample`` (document, embedding, metadata) triples at evenly spaced
+    offsets, so a minority re-embedded by another model anywhere in the
+    collection is as likely to be seen as one at the head. A collection no
+    larger than the sample is read whole. Metadata is required to rebuild the
+    text a layout chunk was embedded from; a row that carries none is judged
+    on its stored document, as a token chunk is."""
+    include = ["documents", "embeddings", "metadatas"]
     total = int(collection.count())
     if total == 0:
         return []
@@ -413,13 +765,29 @@ def _sample_stored_chunks(collection: Any, sample: int) -> list[tuple[str, Any]]
         pages = [collection.get(limit=sample, include=include)]
     else:
         pages = [collection.get(limit=1, offset=i * total // sample, include=include) for i in range(sample)]
-    pairs: list[tuple[str, Any]] = []
+    pairs: list[tuple[str, Any, dict[str, Any]]] = []
     for got in pages:
         docs = got.get("documents") or []
         raw = got.get("embeddings")
         embs = list(raw) if raw is not None else []
-        pairs.extend((d, e) for d, e in zip(docs, embs) if d and e is not None)
+        metas = got.get("metadatas")
+        for i, (doc, emb) in enumerate(zip(docs, embs)):
+            if not doc or emb is None:
+                continue
+            meta = metas[i] if metas is not None and i < len(metas) and isinstance(metas[i], dict) else {}
+            pairs.append((doc, emb, meta))
     return pairs
+
+
+def _collection_mismatched(report: dict[str, Any]) -> bool:
+    judged = report["sampled"] - report["unverifiable"]
+    if not judged:
+        return False
+    median = report["median_self_similarity"]
+    fraction = report["fraction"]
+    if median is not None and median < _VECTOR_SPACE_MIN_SELF_SIM:
+        return True
+    return fraction is not None and fraction > _VECTOR_SPACE_MAX_OUT_FRACTION
 
 
 def probe_vector_space(client: Any, embed: Any, sample: int = _VECTOR_SPACE_SAMPLE) -> dict[str, Any]:
@@ -432,16 +800,24 @@ def probe_vector_space(client: Any, embed: Any, sample: int = _VECTOR_SPACE_SAMP
     ``serving_embedding_model`` existed record the ONNX config name even when
     Quenchforge produced the vector.
 
-    A collection is mismatched when its median self-similarity is under the
-    floor (the whole index was built by another model) or when more than
-    ``_VECTOR_SPACE_MAX_OUT_FRACTION`` of its sample is out of space (a
-    minority was). Each collection reports ``sampled``, ``out_of_space``,
-    ``fraction`` and the median; the totals are rolled up at the top level.
+    Layout chunks are scored against the text they were embedded from (the
+    document title and body, or the body alone), not against the stored
+    document, which wears a source header. A pre-change layout row with no
+    marker is recognised by ``element_type``. When its title can be rebuilt it
+    is checked; when it cannot, a same-model score in the wrong-text band is
+    ``unverifiable`` and is left out of the out-of-space fraction. It is never
+    counted as in space without a hit. A different model still scores about 0
+    and is out of space.
+
+    A collection is mismatched when the median self-similarity of its judged
+    chunks is under the floor (the whole index was built by another model) or
+    when more than ``_VECTOR_SPACE_MAX_OUT_FRACTION`` of those judged chunks
+    are out of space. Each collection reports ``sampled``, ``out_of_space``,
+    ``unverifiable``, ``fraction`` and the median; the totals roll up.
     """
     import statistics
 
     collections: list[dict[str, Any]] = []
-    mismatched: list[dict[str, Any]] = []
     for c in client.list_collections():
         name = _collection_name(c) or "<unknown>"
         try:
@@ -455,33 +831,191 @@ def probe_vector_space(client: Any, embed: Any, sample: int = _VECTOR_SPACE_SAMP
             continue
         if not pairs:
             continue
-        fresh = embed([d for d, _ in pairs])
-        sims = [_cosine(e, f) for (_, e), f in zip(pairs, fresh)]
-        out_of_space = sum(1 for s in sims if s < _VECTOR_SPACE_MIN_SELF_SIM)
+        plans = [texts_for_space_check(doc, meta) for doc, _, meta in pairs]
+        flat: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for plan in plans:
+            start = len(flat)
+            flat.extend(plan.candidates)
+            spans.append((start, len(flat)))
+        fresh = list(embed(flat))
+        out_of_space = 0
+        unverifiable = 0
+        sims: list[float] = []
+        for plan, (start, end), (_, stored, _) in zip(plans, spans, pairs):
+            verdict, sim = judge_vector_space(stored, fresh[start:end], exact=plan.exact)
+            if verdict == _UNVERIFIABLE:
+                unverifiable += 1
+                continue
+            if verdict == _OUT_OF_SPACE:
+                out_of_space += 1
+            if sim is not None:
+                sims.append(sim)
+        judged = len(pairs) - unverifiable
         report: dict[str, Any] = {
             "collection": name,
-            "sampled": len(sims),
+            "sampled": len(pairs),
             "out_of_space": out_of_space,
-            "fraction": round(out_of_space / len(sims), 3),
-            "median_self_similarity": round(statistics.median(sims), 3),
+            "unverifiable": unverifiable,
+            "fraction": round(out_of_space / judged, 3) if judged else None,
+            "median_self_similarity": round(statistics.median(sims), 3) if sims else None,
         }
         collections.append(report)
-        if (
-            report["median_self_similarity"] < _VECTOR_SPACE_MIN_SELF_SIM
-            or report["fraction"] > _VECTOR_SPACE_MAX_OUT_FRACTION
-        ):
-            mismatched.append(report)
     if not collections:
         return {"status": "unverified", "reason": "no stored chunks to sample", "collections_checked": 0}
+    judged_reports = [r for r in collections if r["sampled"] != r["unverifiable"]]
+    if not judged_reports:
+        return {
+            "status": "unverified",
+            "reason": "no stored chunks could be checked against their embedded text",
+            "collections_checked": 0,
+            "sampled": sum(r["sampled"] for r in collections),
+            "out_of_space": 0,
+            "unverifiable": sum(r["unverifiable"] for r in collections),
+            "collections": collections,
+        }
+    mismatched = [r for r in judged_reports if _collection_mismatched(r)]
+    fractions = [r["fraction"] for r in judged_reports if r["fraction"] is not None]
     return {
         "status": "mismatch" if mismatched else "ok",
-        "collections_checked": len(collections),
+        "collections_checked": len(judged_reports),
         "sampled": sum(r["sampled"] for r in collections),
         "out_of_space": sum(r["out_of_space"] for r in collections),
-        "max_fraction": max(r["fraction"] for r in collections),
+        "unverifiable": sum(r["unverifiable"] for r in collections),
+        "max_fraction": max(fractions) if fractions else 0.0,
         "mismatched": mismatched,
         "collections": collections,
     }
+
+
+def _collection_metadata(c: Any) -> dict[str, Any]:
+    if isinstance(c, dict):
+        md = c.get("metadata")
+    else:
+        md = getattr(c, "metadata", None)
+    return md if isinstance(md, dict) else {}
+
+
+def _record_stored_models(client: Any) -> list[str]:
+    """Hand the embedding model(s) the collections record to the config check.
+
+    Chroma collection metadata rarely carries ``embedding_model``; when no
+    collection does, the list is empty and the config check compares against
+    the served model instead (its ``compared_against`` says so). The per-chunk
+    stamp is deliberately not consulted: chunks written before the serving-model
+    stamp existed name the ONNX config model whichever leg produced the vector.
+    """
+    from core.utils.embeddings import set_recorded_embedding_models
+
+    models = sorted({
+        str(md["embedding_model"])
+        for md in (_collection_metadata(c) for c in client.list_collections())
+        if md.get("embedding_model")
+    })
+    set_recorded_embedding_models(models)
+    return models
+
+
+_warned_embed_conflicts: tuple[str, ...] | None = None
+
+
+def warn_embed_config_mismatch() -> dict[str, Any] | None:
+    """Log a WARNING when EMBEDDING_MODEL, the served embed model and the stored
+    vector space disagree. Logged once per distinct set of conflicts, so the
+    refresh tick does not repeat it. Never raises."""
+    global _warned_embed_conflicts
+    try:
+        from core.utils.embeddings import embed_config_mismatch
+
+        mismatch = embed_config_mismatch()
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("app.startup.invariants.embed_config_mismatch", exc)
+        return None
+    if mismatch is None:
+        _warned_embed_conflicts = None
+        return None
+    conflicts = tuple(mismatch["conflicts"])
+    if conflicts != _warned_embed_conflicts:
+        _warned_embed_conflicts = conflicts
+        _startup_logger.warning(
+            "embed_config_mismatch: %s (compared against %s). Retrieval embeds queries "
+            "with the served model; set EMBEDDING_MODEL to the model the collections were "
+            "indexed with.",
+            "; ".join(conflicts), mismatch["compared_against"],
+        )
+    return mismatch
+
+
+def _mismatch_collection_names(mismatched: Any) -> list[str]:
+    if not isinstance(mismatched, list):
+        return []
+    names: list[str] = []
+    for item in mismatched:
+        if isinstance(item, dict):
+            name = item.get("collection")
+        else:
+            name = item
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def _emit_vector_space_mismatch(result: dict[str, Any]) -> None:
+    """One explicit Sentry event for a vector-space mismatch.
+
+    LoggingIntegration keeps ``event_level=None``, so the ERROR log from the
+    probe never becomes an issue. This capture is the issue. It does not
+    change that integration.
+    """
+    import sentry_sdk
+
+    mismatched = result.get("mismatched")
+    names = _mismatch_collection_names(mismatched)
+    tags = {"embedding_vector_space": "mismatch"}
+    if names:
+        # Tag values are strings and Sentry caps them at 200 characters.
+        # The structured list lives on the context.
+        tags["mismatched_collections"] = ",".join(names)[:200]
+    sentry_sdk.capture_message(
+        "embedding_vector_space_mismatch",
+        level="error",
+        tags=tags,
+        contexts={
+            "embedding_vector_space": {
+                "mismatched": mismatched if isinstance(mismatched, list) else [],
+                "collections_checked": result.get("collections_checked"),
+                "max_fraction": result.get("max_fraction"),
+            },
+        },
+    )
+
+
+def _note_vector_space_transition(result: dict[str, Any]) -> None:
+    """Capture on the edge into mismatch, and again only after a later ok.
+
+    A missing or uninitialised SDK must not raise. A failed capture leaves
+    the latch clear so the next tick can retry; a successful one holds it
+    so consecutive mismatch ticks stay silent.
+    """
+    global _vector_space_mismatch_alerted
+    status = result.get("status")
+    with _vector_space_alert_lock:
+        if status == "ok":
+            _vector_space_mismatch_alerted = False
+            return
+        if status != "mismatch" or _vector_space_mismatch_alerted:
+            return
+        # Claim the transition before emitting so the boot probe and the
+        # loop's first tick, which overlap, cannot both capture.
+        _vector_space_mismatch_alerted = True
+    try:
+        _emit_vector_space_mismatch(result)
+    except Exception as exc:
+        with _vector_space_alert_lock:
+            _vector_space_mismatch_alerted = False
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("app.startup.invariants.vector_space_mismatch", exc)
 
 
 def run_startup_vector_space_check() -> dict[str, Any]:
@@ -494,9 +1028,29 @@ def run_startup_vector_space_check() -> dict[str, Any]:
     An embedder that cannot run (daemon down at boot) is "unverified", not a
     mismatch, and the next tick replaces that verdict. ``checked_at`` dates the
     result so a ``/health`` reader can tell a fresh verdict from a stale one.
+
+    It runs in an executor thread, outside any request, so it binds its own
+    request id: the model server logs it and ``job.finished`` carries it.
     """
+    from core.telemetry_kit.estate_telemetry import job
+    from core.utils.tracing import background_request_id
+
+    with background_request_id(), job("vector_space_check"):
+        return _vector_space_check()
+
+
+def _vector_space_check() -> dict[str, Any]:
     global _vector_space_snapshot
     from datetime import datetime, timezone
+
+    try:
+        from app.deps import get_chroma
+
+        _record_stored_models(get_chroma())
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+        log_swallowed_error("app.startup.invariants.recorded_models", exc)
+    warn_embed_config_mismatch()
 
     try:
         from app.deps import get_chroma
@@ -520,6 +1074,7 @@ def run_startup_vector_space_check() -> dict[str, Any]:
         )
     result["checked_at"] = datetime.now(tz=timezone.utc).isoformat()
     _vector_space_snapshot = result
+    _note_vector_space_transition(result)
     return result
 
 
@@ -586,8 +1141,39 @@ def healthy_from(snapshot: dict[str, Any]) -> bool:
     every ``/health`` rebuild against the live ``nli_model_loaded`` probe,
     so a snapshot frozen mid-refresh can't pin the gate stale for the rest
     of the ``INVARIANTS_REFRESH_S`` cadence).
+
+    ``fact_orphans`` is deliberately not part of this gate. A non-zero count
+    is surfaced as ``invariant_warnings`` and /health status "degraded".
     """
     return bool(snapshot.get("nli_model_loaded"))
+
+
+def fact_orphan_count(value: Any) -> int:
+    """Coerce a fact_orphans probe value. Missing or non-numeric is 0.
+
+    ``-1`` (the probe-failed sentinel) is preserved so callers can tell a
+    failed probe from a clean graph. Booleans are not counts.
+    """
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def fact_orphan_warnings(value: Any) -> list[dict[str, Any]]:
+    """Warning entries for a positive fact-orphan count. Empty otherwise.
+
+    The cleanup command is the operator remediation. A zero count and the
+    ``-1`` probe-failure sentinel produce no warning; the failure is already
+    on ``errors``.
+    """
+    count = fact_orphan_count(value)
+    if count <= 0:
+        return []
+    from scripts.cleanup_fact_orphans import APPLY_COMMAND
+    return [{"code": "fact_orphans", "count": count, "cleanup": APPLY_COMMAND}]
 
 
 def run_invariants(chroma: Any, redis: Any, neo4j: Any) -> dict[str, Any]:
@@ -596,22 +1182,25 @@ def run_invariants(chroma: Any, redis: Any, neo4j: Any) -> dict[str, Any]:
     Critical invariants (flip ``healthy_invariants`` to False when violated):
         * ``nli_model_loaded`` must be True.
 
-    Non-critical (reported for dashboards, don't flip healthy):
-        * ``collections_empty``
+    Non-critical (reported for dashboards, don't flip healthy_invariants):
+        * ``collections_empty`` — empty built-in collections whose domain has
+          an entitled writer or a connected source. A taxonomy collection
+          with neither is not listed.
         * ``verification_report_orphans`` — historical data can't be
           backfilled; the migration (m0001) already ran.  New orphans would
           indicate a writer regression but we don't 503 on them here.
         * ``fact_orphans`` — :Fact nodes with no inbound :HAS_FACT edge.
-          Always 0 until the Phase C writer lands (m0006 is schema-only);
-          a non-zero count thereafter is a writer regression signal, not a
-          hard failure.
+          A count above 0 adds an ``invariant_warnings`` entry naming
+          ``python -m scripts.cleanup_fact_orphans --apply``. It does not
+          flip ``healthy_invariants`` (existing graphs already hold orphans).
+          /health turns status to "degraded" while the count is non-zero.
 
     Returns a dict that is always JSON-serializable and never raises.
     """
     snapshot: dict[str, Any] = {"errors": []}
 
     try:
-        snapshot.update(_probe_chroma(chroma))
+        snapshot.update(_probe_chroma(chroma, neo4j))
     except Exception as exc:
         from core.utils.swallowed import log_swallowed_error
         log_swallowed_error('app.startup.invariants', exc)
@@ -688,7 +1277,9 @@ def run_invariants(chroma: Any, redis: Any, neo4j: Any) -> dict[str, Any]:
         snapshot["swallowed_errors_last_hour"] = {}
 
     # Criticality gate — /health uses this to choose HTTP status.
+    # fact_orphans stays out of the gate; a positive count is a warning.
     snapshot["healthy_invariants"] = healthy_from(snapshot)
+    snapshot["invariant_warnings"] = fact_orphan_warnings(snapshot.get("fact_orphans", 0))
     return snapshot
 
 

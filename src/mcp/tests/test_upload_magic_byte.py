@@ -50,6 +50,14 @@ class TestMagicBytesValidation:
             validate_magic_bytes(".pdf", b"random binary \x00\x01\x02", filename="x.pdf")
         assert exc_info.value.status_code == 422
 
+    def test_ole_header_is_a_word_document_when_the_sniffer_has_no_name(self):
+        # filetype 1.2 does not match a compound-file header. The header is enough.
+        ole = bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64
+        validate_magic_bytes(".doc", ole, filename="document.doc")
+        with pytest.raises(HTTPException) as exc_info:
+            validate_magic_bytes(".pdf", ole, filename="x.pdf")
+        assert exc_info.value.status_code == 422
+
     def test_unmapped_suffix_bypasses(self):
         # A suffix not in the acceptable-types map fails-open (logged, not rejected).
         # We pass ZIP bytes with an .rtf extension — filetype detects "zip" but

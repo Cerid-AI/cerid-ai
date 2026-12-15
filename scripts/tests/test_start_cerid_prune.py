@@ -55,6 +55,7 @@ def _run(tmp_path: Path, *args: str, **env: str) -> tuple[subprocess.CompletedPr
     (root / "scripts" / "lib").mkdir(parents=True)
     shutil.copy(REPO / "scripts" / "start-cerid.sh", root / "scripts" / "start-cerid.sh")
     shutil.copy(REPO / "scripts" / "lib" / "healthcheck.sh", root / "scripts" / "lib" / "healthcheck.sh")
+    shutil.copy(REPO / "scripts" / "lib" / "data-root.sh", root / "scripts" / "lib" / "data-root.sh")
     (root / "docker-compose.yml").write_text("services: {}\n")
     (root / ".env").write_text("OLLAMA_ENABLED=false\n")
     home = tmp_path / "home"

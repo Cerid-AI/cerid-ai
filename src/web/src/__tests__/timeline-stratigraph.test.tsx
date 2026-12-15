@@ -31,6 +31,10 @@ import type { StrataEvent } from "@/components/subjects/timeline/stratigraph/str
 // Stub StratigraphCanvas — d3 + canvas-2D not available in jsdom
 // ---------------------------------------------------------------------------
 
+vi.mock("@/lib/api/knowledge-stats", () => ({
+  fetchKnowledgeStats: vi.fn().mockResolvedValue({ nodes: { artifacts: 0 } }),
+}))
+
 vi.mock(
   "@/components/subjects/timeline/stratigraph/StratigraphCanvas",
   () => ({
@@ -255,13 +259,13 @@ describe("Timeline — empty state", () => {
     mockFetchStrata.mockResolvedValue(makeStrataData({ bucket_dates: [], totals: { mentions: 0, entities_introduced: 0 } }))
     render(<Timeline />, { wrapper: createWrapper() })
     await waitFor(() => expect(screen.getByTestId("timeline-empty")).toBeInTheDocument())
-    expect(screen.getByText(/no knowledge activity yet/i)).toBeInTheDocument()
+    expect(await screen.findByText("Nothing ingested yet")).toBeInTheDocument()
   })
 
   it("empty state has no axe violations", async () => {
     mockFetchStrata.mockResolvedValue(makeStrataData({ bucket_dates: [], totals: { mentions: 0, entities_introduced: 0 } }))
     const { container } = render(<Timeline />, { wrapper: createWrapper() })
-    await waitFor(() => screen.getByTestId("timeline-empty"))
+    await waitFor(() => screen.getByText("Nothing ingested yet"))
     const results = await axe(container)
     expect(results).toHaveNoViolations()
   })
@@ -635,7 +639,7 @@ describe("Timeline — a11y", () => {
   it("empty state has no axe violations", async () => {
     mockFetchStrata.mockResolvedValue(makeStrataData({ bucket_dates: [], totals: { mentions: 0, entities_introduced: 0 } }))
     const { container } = render(<Timeline />, { wrapper: createWrapper() })
-    await waitFor(() => screen.getByTestId("timeline-empty"))
+    await waitFor(() => screen.getByText("Nothing ingested yet"))
     const results = await axe(container)
     expect(results).toHaveNoViolations()
   })

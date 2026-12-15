@@ -43,7 +43,8 @@ import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PaneError } from "@/components/ui/pane-error"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { EmptyState } from "@/components/ui/empty-state"
+import { SubjectsNotComputed, SUBJECT_COMPUTE_JOBS, SUBJECT_PANES } from "@/components/subjects/subjects-not-computed"
+import { useArtifactCount } from "@/components/subjects/use-artifact-count"
 
 import { useCommunities, useCommunity } from "@/hooks/use-communities"
 import type { CommunitySummary, CommunityFull } from "@/lib/types/community"
@@ -317,6 +318,7 @@ export function GraphExplorer({
 }: GraphExplorerProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const { data: communities, isLoading, isError, refetch } = useCommunities()
+  const artifactCount = useArtifactCount()
   const navigation = useNavigation()
   // Default callbacks wire to the cross-pane navigation context so the
   // pane is self-sufficient when mounted bare. Callers (tests, future
@@ -382,10 +384,10 @@ export function GraphExplorer({
   if (!communities || communities.length === 0) {
     return (
       <div className="p-4">
-        <EmptyState
-          icon={Network}
-          title="No communities yet"
-          description="Communities are detected from your corpus. Ingest more documents and run the background refresh."
+        <SubjectsNotComputed
+          artifactCount={artifactCount}
+          jobId={SUBJECT_COMPUTE_JOBS.communities}
+          pane={SUBJECT_PANES.communities}
         />
       </div>
     )

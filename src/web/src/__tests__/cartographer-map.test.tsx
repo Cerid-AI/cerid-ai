@@ -16,6 +16,10 @@ import type { GraphMapResponse } from "@/lib/api/graph-map"
 // supported. Mock before any sigma imports.
 // ---------------------------------------------------------------------------
 
+vi.mock("@/lib/api/knowledge-stats", () => ({
+  fetchKnowledgeStats: vi.fn().mockResolvedValue({ nodes: { artifacts: 0 } }),
+}))
+
 vi.mock("sigma", () => {
   class MockCaptor {
     on = vi.fn()
@@ -256,7 +260,7 @@ describe("CartographerMap — loading state", () => {
     expect(screen.getByText(/graph map fetch failed: 503/i)).toBeTruthy()
   })
 
-  it("renders empty state when data has no entities", () => {
+  it("renders empty state when data has no entities", async () => {
     render(
       <CartographerMap
         lens="cluster"
@@ -270,7 +274,7 @@ describe("CartographerMap — loading state", () => {
       />,
       { wrapper: createWrapper() },
     )
-    expect(screen.getByText(/no map data yet/i)).toBeTruthy()
+    expect(await screen.findByText("Nothing ingested yet")).toBeTruthy()
   })
 })
 

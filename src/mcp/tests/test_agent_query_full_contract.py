@@ -146,9 +146,21 @@ def wired_crag():
     """Attach an external registry + extractor, and detach afterwards.
 
     The DI seam is module-global; leaving it wired would silently change every
-    later test in the session.
+    later test in the session. A one-row external batch is scored by the real
+    blend; the stub keeps that row in the pool so these tests stay about the
+    merge, and they do not load the cross-encoder model.
     """
     from core.agents import crag
+
+    started = [
+        patch("core.retrieval.reranker._score_pairs", lambda _q, docs: [0.9] * len(docs)),
+        patch("config.RERANK_MODE", "cross_encoder"),
+        patch("config.ENABLE_CASCADE_RERANK", False),
+        patch("core.agents.query_agent._maybe_rerank_via_quenchforge", new=AsyncMock(return_value=None)),
+        patch("core.agents.query_agent._maybe_rerank_via_sidecar", new=AsyncMock(return_value=None)),
+    ]
+    for p in started:
+        p.start()
 
     def _wire(rows):
         registry = _FakeExternalRegistry(rows)
@@ -156,9 +168,13 @@ def wired_crag():
         crag.set_search_term_extractor(lambda q: q)
         return registry
 
-    yield _wire
-    crag.set_external_source_registry(None)
-    crag.set_search_term_extractor(None)
+    try:
+        yield _wire
+    finally:
+        crag.set_external_source_registry(None)
+        crag.set_search_term_extractor(None)
+        for p in reversed(started):
+            p.stop()
 
 
 def _legacy_kb_result():
@@ -311,8 +327,9 @@ async def test_wired_crag_merge_keeps_every_field_the_envelope_does_not_model(wi
 @pytest.mark.asyncio
 async def test_an_external_hit_competes_for_top_k_on_relevance(wired_crag):
     """The top_k cap runs after CRAG. External rows appended behind every KB row
-    were the first cut: a Wikipedia hit at 0.54 lost to KB rows at 0.2, so
-    no external source ever reached a caller."""
+    were the first cut: a Wikipedia hit discounted to 0.54 lost to KB rows at
+    0.2, so no external source ever reached a caller. The stubbed cross-encoder
+    blends that constant and the row still outranks the weak KB hits."""
     from core.agents.query_agent import agent_query_full
 
     wired_crag([{"content": "Lagos population", "url": "https://w/Lagos", "source_name": "Wikipedia", "relevance": 0.9}])

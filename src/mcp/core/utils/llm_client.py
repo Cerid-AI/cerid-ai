@@ -28,10 +28,11 @@ import threading
 import uuid
 from dataclasses import replace
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
 
+from core.privacy.egress import mask_messages
 from core.routing.model_catalog import current_model_id, reasoning_floor
 from core.utils.circuit_breaker import get_breaker
 from core.utils.loop_local import LoopLocal
@@ -42,6 +43,40 @@ if TYPE_CHECKING:
     from core.routing.smart_router import RouteDecision
 
 _logger = logging.getLogger("ai-companion.llm_client")
+
+# core/ must not import app/. The memory server installs this at startup.
+_model_usage_observer: Callable[[Any, Any, Any], None] | None = None
+
+
+def set_model_usage_observer(
+    observer: Callable[[Any, Any, Any], None] | None,
+) -> Callable[[Any, Any, Any], None] | None:
+    """Replace the usage counter. Returns the previous one."""
+    global _model_usage_observer
+    previous = _model_usage_observer
+    _model_usage_observer = observer
+    return previous
+
+
+def _note_model_usage(model: Any, prompt_tokens: Any = None, completion_tokens: Any = None) -> None:
+    """Count one model call by token counts. Never raises and takes no money value."""
+    observer = _model_usage_observer
+    if observer is None:
+        return
+    try:
+        observer(model, prompt_tokens, completion_tokens)
+    except Exception as exc:
+        from core.utils.swallowed import log_swallowed_error
+
+        log_swallowed_error("core.utils.llm_client.note_model_usage", exc)
+
+
+def _note_openai_usage(data: Any, model: str) -> None:
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        usage = {}
+    served = data.get("model") if isinstance(data, dict) else None
+    _note_model_usage(served or model, usage.get("prompt_tokens"), usage.get("completion_tokens"))
 
 
 def _extract_content(data: dict) -> str:
@@ -272,7 +307,8 @@ def _build_openrouter_headers(api_key: str, idem_key: str) -> dict[str, str]:
         "Content-Type": "application/json",
         "Idempotency-Key": idem_key,
     }
-    headers.update(tracing_headers())
+    # OpenRouter is a third party. The run id stays on this machine.
+    headers.update(tracing_headers("https://openrouter.ai/api/v1"))
     return headers
 
 
@@ -381,7 +417,7 @@ async def _call_openai_compatible(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    headers.update(tracing_headers())
+    headers.update(tracing_headers(base_url))
     breaker = get_breaker(breaker_name)
 
     async def _do_call() -> str:
@@ -392,6 +428,7 @@ async def _call_openai_compatible(
             resp = await client.post("/chat/completions", **post_kwargs)
             resp.raise_for_status()
             data = resp.json()
+            _note_openai_usage(data, model)
             return _extract_content(data)
 
     return await breaker.call(_do_call)
@@ -460,7 +497,7 @@ async def _call_anthropic(
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }
-    headers.update(tracing_headers())
+    headers.update(tracing_headers(base_url))
     breaker = get_breaker(breaker_name)
 
     async def _do_call() -> str:
@@ -471,6 +508,11 @@ async def _call_anthropic(
             resp = await client.post("/messages", **post_kwargs)
             resp.raise_for_status()
             data = resp.json()
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if not isinstance(usage, dict):
+                usage = {}
+            served = data.get("model") if isinstance(data, dict) else None
+            _note_model_usage(served or model, usage.get("input_tokens"), usage.get("output_tokens"))
             return "".join(
                 block.get("text", "")
                 for block in data.get("content", [])
@@ -535,7 +577,7 @@ async def _call_gemini(
         "x-goog-api-key": api_key,
         "content-type": "application/json",
     }
-    headers.update(tracing_headers())
+    headers.update(tracing_headers(base_url))
     breaker = get_breaker(breaker_name)
 
     async def _do_call() -> str:
@@ -546,6 +588,10 @@ async def _call_gemini(
             resp = await client.post(f"/models/{model}:generateContent", **post_kwargs)
             resp.raise_for_status()
             data = resp.json()
+            meta = data.get("usageMetadata") if isinstance(data, dict) else None
+            if not isinstance(meta, dict):
+                meta = {}
+            _note_model_usage(model, meta.get("promptTokenCount"), meta.get("candidatesTokenCount"))
             candidates = data.get("candidates", [])
             if not candidates:
                 return ""
@@ -601,6 +647,7 @@ async def call_llm(
     from core.routing.egress import require_cloud_egress
 
     require_cloud_egress("cloud LLM call")
+    messages = mask_messages(messages)
     if not model:
         model = os.getenv("INTERNAL_LLM_MODEL", "") or _DEFAULT_INTERNAL_MODEL
 
@@ -692,6 +739,7 @@ async def call_llm(
             resp.raise_for_status()
             reset_auth_failure_count()
             data = resp.json()
+            _note_openai_usage(data, model)
             return _extract_content(data)
 
     try:
@@ -736,21 +784,27 @@ async def call_llm(
 
 
 async def call_llm_raw(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     *,
     model: str = "",
-    temperature: float = 0.1,
+    temperature: float | None = 0.1,
     max_tokens: int = 500,
     timeout: float | None = None,
     response_format: dict | None = None,
     extra_payload: dict | None = None,
     breaker_name: str = "openrouter",
     cost_sensitivity: str = "medium",  # noqa: ARG001 — observability / forward-compat
+    pinned: bool = False,
 ) -> dict:
     """Like :func:`call_llm` but returns the full parsed response dict.
 
     Used by verification which needs access to annotations (source URLs)
     and the raw message object, not just the text content.
+
+    ``pinned`` sends ``model`` exactly as given: no family auto-update and no
+    reasoning floor, so a caller that allowlists a model is billed for that
+    model and the ``max_tokens`` it asked for. ``temperature=None`` omits it,
+    leaving the model's default.
     """
     # E1 CR-008 (BYOK): call_llm_raw intentionally has NO byok_target branch,
     # unlike call_llm above. This is the verification web transport — its models
@@ -764,6 +818,7 @@ async def call_llm_raw(
     from core.routing.egress import require_cloud_egress
 
     require_cloud_egress("cloud LLM call")
+    messages = mask_messages(messages)
     api_key = os.getenv("OPENROUTER_API_KEY", "")
     if not api_key:
         raise RuntimeError(
@@ -774,19 +829,21 @@ async def call_llm_raw(
     if not model:
         model = os.getenv("INTERNAL_LLM_MODEL", "") or _DEFAULT_INTERNAL_MODEL
 
-    model = _strip_openrouter_prefix(current_model_id(model))
+    model = _strip_openrouter_prefix(model if pinned else current_model_id(model))
 
     payload: dict = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     if response_format:
         payload["response_format"] = response_format
     if extra_payload:
         payload.update(extra_payload)
-    _apply_reasoning_floor(payload)
+    if not pinned:
+        _apply_reasoning_floor(payload)
 
     breaker = get_breaker(breaker_name)
     # See call_llm: per-call key, stable across breaker-internal retries.
@@ -807,7 +864,9 @@ async def call_llm_raw(
                 raise CreditExhaustedError("openrouter")
             resp.raise_for_status()
             reset_auth_failure_count()
-            return resp.json()
+            data = resp.json()
+            _note_openai_usage(data, model)
+            return data
 
     try:
         return await breaker.call(_do_call)
@@ -1010,6 +1069,7 @@ async def _call_ollama_direct(
             try:
                 resp = await client.post(
                     f"{ollama_url}/api/chat",
+                    headers=tracing_headers(ollama_url),
                     json={
                         "model": model,
                         "messages": messages,
@@ -1024,6 +1084,11 @@ async def _call_ollama_direct(
         resp.raise_for_status()
         _record_pacing_success(interactive=True)
         data = resp.json()
+        _note_model_usage(
+            str(data.get("model") or model),
+            data.get("prompt_eval_count"),
+            data.get("eval_count"),
+        )
         return (
             data.get("message", {}).get("content", ""),
             str(data.get("model") or ""),

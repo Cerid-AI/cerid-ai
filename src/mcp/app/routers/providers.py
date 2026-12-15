@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 import config
+from config.key_validation import is_usable_api_key, normalized_api_key
 from config.providers import (
     PROVIDER_REGISTRY,
     get_configured_providers,
@@ -484,8 +485,8 @@ async def get_ollama_recommendations():
 # per tab, and every poll used to hit OpenRouter upstream. One TTL'd result
 # collapses all tabs/cadences to at most one upstream probe per minute.
 # Error results are cached too: hammering a failing upstream faster than the
-# TTL cannot help. The unconfigured (no-key) response is never cached so a
-# freshly-entered key takes effect immediately.
+# TTL cannot help. The unconfigured (no usable key) response is never cached
+# so a freshly-entered key takes effect immediately.
 _CREDITS_CACHE_TTL_SECONDS = 60.0
 _credits_cache: tuple[float, dict] | None = None
 
@@ -494,8 +495,8 @@ _credits_cache: tuple[float, dict] | None = None
 async def get_provider_credits():
     """Get OpenRouter credit balance and usage stats (cached ~60s)."""
     global _credits_cache
-    api_key = os.getenv("OPENROUTER_API_KEY", "")
-    if not api_key:
+    api_key = normalized_api_key(os.getenv("OPENROUTER_API_KEY"))
+    if not is_usable_api_key(api_key):
         return {"configured": False, "message": "No OpenRouter API key configured"}
 
     now = time.monotonic()
@@ -539,18 +540,28 @@ async def get_provider_credits():
             result["usage_monthly"] = round(key_data.get("usage_monthly", 0), 2)
             result["is_free_tier"] = key_data.get("is_free_tier", False)
 
-        # CH-CREDITS: status/warning derive from balance unconditionally.
-        # Hoisted out of the /auth/key block so a /credits-200 +
-        # /auth/key-failure path still reports a deterministic status.
-        balance = result.get("balance", 0)
-        if balance <= 0:
-            result["status"] = "exhausted"
-            result["warning"] = "Credits exhausted — add credits to continue using paid models"
-        elif balance < 5:
-            result["status"] = "low"
-            result["warning"] = f"Low credits (${balance:.2f} remaining)"
-        else:
-            result["status"] = "ok"
+        # A 401/403 means OpenRouter rejected the key. Do not invent
+        # "exhausted" from a balance that was never parsed. exhausted / low / ok
+        # are only derived once /credits actually returned a balance. A
+        # rejection wins over that derivation: a zero balance next to a 401
+        # is still an invalid key.
+        rejected = (
+            credits_resp.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+            or key_resp.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+        )
+        if rejected:
+            result["status"] = "invalid_key"
+            result["warning"] = "OpenRouter rejected the API key"
+        elif "balance" in result:
+            balance = result["balance"]
+            if balance <= 0:
+                result["status"] = "exhausted"
+                result["warning"] = "Credits exhausted — add credits to continue using paid models"
+            elif balance < 5:
+                result["status"] = "low"
+                result["warning"] = f"Low credits (${balance:.2f} remaining)"
+            else:
+                result["status"] = "ok"
     except Exception as e:
         log_swallowed_error('app.routers.providers', e)
         logger.warning("OpenRouter credit check failed: %s", e)

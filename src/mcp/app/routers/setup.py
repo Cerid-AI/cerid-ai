@@ -25,6 +25,7 @@ import config
 from app.routers import health
 from app.services.private_mode import get_private_mode_level
 from config.environment_profiles import classify_hardware, resolve_profile, suggest_profile
+from config.key_validation import is_usable_api_key
 from core.utils.swallowed import log_swallowed_error
 from utils.local_model_server import NEUTRAL_NAME, identify_local_server_async
 
@@ -185,16 +186,19 @@ def _is_configured() -> bool:
     """True when the instance has one provider to answer with: the required
     API keys, or a local model server. An install that runs on local inference
     alone was never configured, and the wizard reopened in every browser."""
-    if all(os.environ.get(k, "").strip() for k in _REQUIRED_KEYS):
+    if all(is_usable_api_key(os.environ.get(k)) for k in _REQUIRED_KEYS):
         return True
     return _local_provider_configured()
 
 
 def _missing_keys() -> list[str]:
-    """The keys setup still needs. None, once a local provider stands in."""
+    """The keys setup still needs. None, once a local provider stands in.
+
+    A placeholder or malformed value is missing: it cannot authenticate.
+    """
     if _local_provider_configured():
         return []
-    return [k for k in _REQUIRED_KEYS if not os.environ.get(k, "").strip()]
+    return [k for k in _REQUIRED_KEYS if not is_usable_api_key(os.environ.get(k))]
 
 
 def _onboarding_complete() -> bool:
@@ -555,17 +559,13 @@ async def _fallback_validate(provider: str, api_key: str) -> KeyValidationRespon
         return KeyValidationResponse(valid=False, error=str(exc))
 
 
-# Display-only sentinels the frontend round-trips when the user never
-# typed a real key (the field shows e.g. "(from .env)" as a masked
-# placeholder). Persisting these would clobber the real env value with
-# the literal placeholder string and brick auth on the next restart.
-_KEY_PLACEHOLDERS = {"(from .env)", "(configured)", "__env__"}
-
-
 def _accept_key(value: str | None) -> bool:
-    if not value:
-        return False
-    return value.strip() not in _KEY_PLACEHOLDERS
+    """True when the wizard sent a key worth persisting.
+
+    The same rule as setup status: a display sentinel or other unusable
+    value must not clobber a real env-loaded key.
+    """
+    return is_usable_api_key(value)
 
 
 @router.post("/configure", response_model=ConfigureResponse)
@@ -642,11 +642,23 @@ async def configure(req: ConfigureRequest) -> ConfigureResponse:
         if not updates:
             return ConfigureResponse(success=False, error="No configuration provided")
 
+        # Provision a field-encryption key on first setup, only when the env
+        # file has no non-empty value (an existing key is never touched).
+        # File only, not os.environ: the encryptor is initialised once per
+        # process, so encryption turns on at the next restart.
+        from utils.encryption_key import ENV_VAR, env_text_has_key, generate_key
+
+        if not env_text_has_key(_read_env_file()):
+            updates[ENV_VAR] = generate_key()
+            _logger.info("Provisioned %s in the env file (takes effect at next restart)", ENV_VAR)
+
         _update_env_file(updates)
 
         # Also inject into the current process environment so subsequent
         # health checks pick up the change without a restart.
         for key, value in updates.items():
+            if key == ENV_VAR:
+                continue
             os.environ[key] = value
 
         if local_backend:
@@ -703,10 +715,12 @@ async def _post_configure_warmup() -> None:
     except Exception as exc:
         log_swallowed_error("app.routers.setup.post_configure_reranker_warmup", exc)
     try:
-        from core.utils.embeddings import get_embedding_function
+        import asyncio
+
+        from core.utils.embeddings import get_embedding_function, warm_primary_embedder
         ef = get_embedding_function()
         if ef:
-            ef(["warmup"])
+            await asyncio.get_running_loop().run_in_executor(None, warm_primary_embedder, ef)
             _logger.info("Post-configure: Embedding model pre-warmed")
     except Exception as exc:
         log_swallowed_error("app.routers.setup.post_configure_embeddings_warmup", exc)

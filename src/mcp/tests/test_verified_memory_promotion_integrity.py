@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
 from core.agents.verified_memory import promote_verified_facts
 
 
@@ -176,3 +178,17 @@ def test_a_claim_whose_memory_exists_is_not_promoted_again():
     collection = _Collection()
     counts = _promote(_KB_CLAIM, _Chroma(collection), driver, lambda _d, m: m["id"])
     assert counts["promoted"] == 0 and counts["skipped_duplicate"] == 1 and not collection.added
+
+
+@pytest.mark.real_registry
+def test_an_unusable_span_registry_holds_every_promotion(tmp_path, monkeypatch):
+    """A memory is a derived pass: its masking would miss known values."""
+    from core.privacy import registry
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "none"))
+    registry.reset_cache()
+    collection = _Collection()
+    counts = _promote(_KB_CLAIM, _Chroma(collection), _Driver(), lambda _d, _m: "mem-1")
+    registry.reset_cache()
+    assert counts["promoted"] == 0 and counts["held_registry_unavailable"] == 1
+    assert collection.added == []

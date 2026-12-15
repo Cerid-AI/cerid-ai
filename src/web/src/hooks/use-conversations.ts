@@ -53,6 +53,15 @@ function markPrivate(c: Conversation): Conversation {
   return !c.private && isPrivateModeActive() ? { ...c, private: true } : c
 }
 
+/** Append one message, naming the conversation from its first user message. */
+function appendMessage(c: Conversation, message: ChatMessage): Conversation {
+  const messages = [...c.messages, message]
+  const title = c.messages.length === 0 && message.role === "user"
+    ? message.content.slice(0, 60) + (message.content.length > 60 ? "..." : "")
+    : c.title
+  return markPrivate({ ...c, messages, title, updatedAt: Date.now() })
+}
+
 const VALID_MODEL_IDS = new Set(MODELS.map((m) => m.id))
 
 /** Migrate old model IDs (missing openrouter/ prefix), validate against current MODELS list,
@@ -147,8 +156,26 @@ type ServerOp = { kind: "upsert"; convo: Conversation } | { kind: "delete" }
 export function useConversations() {
   const [conversations, setConversations] = useState<Conversation[]>(loadConversations)
   const [activeId, setActiveId] = useState<string | null>(null)
+  // A new chat is a draft until its first message. It lives beside the saved
+  // list so Recent/History (which read `conversations` / `visibleConversations`)
+  // never render a row, and so every save/sync path that dumps that list
+  // cannot write it. `draftRef` is the synchronous copy: create() and
+  // addMessage() run in the same turn, before this state re-renders.
+  const [draft, setDraft] = useState<Conversation | null>(null)
+  const draftRef = useRef<Conversation | null>(null)
 
-  const active = conversations.find((c) => c.id === activeId) ?? null
+  const active =
+    (draft && draft.id === activeId ? draft : conversations.find((c) => c.id === activeId)) ?? null
+
+  // Switching to another conversation drops an unused draft. Nothing was
+  // stored, so there is no local delete and no server op.
+  useEffect(() => {
+    const pending = draftRef.current
+    if (pending && activeId !== pending.id) {
+      draftRef.current = null
+      setDraft(null)
+    }
+  }, [activeId])
 
   // Set when a server sync op fails and cleared on the next success — a
   // persistent "not syncing" signal instead of the previous fire-and-forget
@@ -329,6 +356,36 @@ export function useConversations() {
     }
   }, [clearTombstone])
 
+  // First message on a draft: move it into the saved list and write it once,
+  // already containing that message. The server upsert is immediate, matching
+  // the old create() flush, so the row exists as soon as the user has spoken.
+  const promoteDraft = useCallback((promoted: Conversation) => {
+    draftRef.current = null
+    setDraft(null)
+    // Only the idempotent local write runs inside the updater. React StrictMode
+    // invokes updaters twice, and the immediate server upsert would go out twice.
+    setConversations((prev) => {
+      const next = [promoted, ...prev.filter((c) => c.id !== promoted.id)]
+      flushLocalNow(next)
+      return next
+    })
+    enqueueServer(promoted.id, { kind: "upsert", convo: promoted }, true)
+  }, [flushLocalNow, enqueueServer])
+
+  // True when `convoId` is the open draft. Gaining a message promotes it.
+  // Every other edit (model switch included) stays in memory and writes nothing.
+  const editDraft = useCallback((convoId: string, fn: (c: Conversation) => Conversation): boolean => {
+    const current = draftRef.current
+    if (!current || current.id !== convoId) return false
+    const next = fn(current)
+    if (next.messages.length > 0) promoteDraft(next)
+    else {
+      draftRef.current = next
+      setDraft(next)
+    }
+    return true
+  }, [promoteDraft])
+
   const create = useCallback((model: string) => {
     const convo: Conversation = {
       id: uuid(),
@@ -339,78 +396,72 @@ export function useConversations() {
       updatedAt: Date.now(),
     }
     // A brand-new id can't be a deleted one; drop any stale tombstone.
+    // A fresh uuid is not in the set, so this does not write storage.
     clearTombstone(convo.id)
-    setConversations((prev) => {
-      const next = [convo, ...prev]
-      flushLocalNow(next)
-      return next
-    })
+    // Replacing an unused draft discards it. It was never stored.
+    draftRef.current = convo
+    setDraft(convo)
     setActiveId(convo.id)
-    enqueueServer(convo.id, { kind: "upsert", convo }, true)
     return convo.id
-  }, [clearTombstone, flushLocalNow, enqueueServer])
+  }, [clearTombstone])
 
   const addMessage = useCallback((convoId: string, message: ChatMessage) => {
+    if (editDraft(convoId, (c) => appendMessage(c, message))) return
     setConversations((prev) => {
-      const next = prev.map((c) => {
-        if (c.id !== convoId) return c
-        const messages = [...c.messages, message]
-        const title = c.messages.length === 0 && message.role === "user"
-          ? message.content.slice(0, 60) + (message.content.length > 60 ? "..." : "")
-          : c.title
-        return markPrivate({ ...c, messages, title, updatedAt: Date.now() })
-      })
+      const next = prev.map((c) => (c.id === convoId ? appendMessage(c, message) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   const updateLastMessage = useCallback((convoId: string, content: string) => {
+    const apply = (c: Conversation): Conversation => {
+      const messages = [...c.messages]
+      if (messages.length > 0) {
+        messages[messages.length - 1] = { ...messages[messages.length - 1], content }
+      }
+      return markPrivate({ ...c, messages, updatedAt: Date.now() })
+    }
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) => {
-        if (c.id !== convoId) return c
-        const messages = [...c.messages]
-        if (messages.length > 0) {
-          messages[messages.length - 1] = { ...messages[messages.length - 1], content }
-        }
-        return markPrivate({ ...c, messages, updatedAt: Date.now() })
-      })
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined, streaming: true })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   const updateLastMessageModel = useCallback((convoId: string, model: string) => {
+    const apply = (c: Conversation): Conversation => {
+      const messages = [...c.messages]
+      const last = messages[messages.length - 1]
+      if (last?.role === "assistant") {
+        messages[messages.length - 1] = { ...last, model }
+      }
+      return { ...c, messages, updatedAt: Date.now() }
+    }
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) => {
-        if (c.id !== convoId) return c
-        const messages = [...c.messages]
-        const last = messages[messages.length - 1]
-        if (last?.role === "assistant") {
-          messages[messages.length - 1] = { ...last, model }
-        }
-        return { ...c, messages, updatedAt: Date.now() }
-      })
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       // Route through the server too — model-fallback attribution on an aborted
       // stream was previously localStorage-only and never reached the server (CR-110).
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined, streaming: true })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   const updateModel = useCallback((convoId: string, model: string) => {
+    const apply = (c: Conversation): Conversation => ({ ...c, model, updatedAt: Date.now() })
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) =>
-        c.id === convoId ? { ...c, model, updatedAt: Date.now() } : c
-      )
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   // Forget conversations (and whatever derived items the delete dialog
   // selected) through the server's forget engine. The tombstone is written
@@ -420,10 +471,28 @@ export function useConversations() {
     ids: string[],
     opts: { mode: ForgetMode; derived?: ForgetSubject[] },
   ): Promise<ForgetOutcome> => {
-    if (ids.length === 0) return { status: "failed" }
-    const idSet = new Set(ids)
+    // A draft was never stored. Drop it with no tombstone and no server call,
+    // then forget whatever saved conversations were actually named.
+    let targetIds = ids
+    const draftId = draftRef.current?.id
+    if (draftId && targetIds.includes(draftId)) {
+      draftRef.current = null
+      setDraft(null)
+      targetIds = targetIds.filter((id) => id !== draftId)
+      if (targetIds.length === 0) {
+        setConversations((prev) => {
+          setActiveId((current) => (
+            current === draftId ? (prev.find((c) => !c.archived)?.id ?? null) : current
+          ))
+          return prev
+        })
+        return { status: "done", result: { forget_id: "", state: "trashed", receipt: null } }
+      }
+    }
+    if (targetIds.length === 0) return { status: "failed" }
+    const idSet = new Set(targetIds)
     // A save still waiting in the debounce must not land after the forget.
-    for (const id of ids) {
+    for (const id of targetIds) {
       const timer = serverTimersRef.current.get(id)
       if (timer) clearTimeout(timer)
       serverTimersRef.current.delete(id)
@@ -444,10 +513,10 @@ export function useConversations() {
     if (isPrivateModeActive()) return { status: "deferred" }  // CR-061: nothing leaves the browser
     try {
       const result = await forgetSubjects(
-        [...ids.map((id) => ({ kind: "conversation" as const, id })), ...(opts.derived ?? [])],
+        [...targetIds.map((id) => ({ kind: "conversation" as const, id })), ...(opts.derived ?? [])],
         opts.mode,
       )
-      for (const id of ids) clearTombstone(id)
+      for (const id of targetIds) clearTombstone(id)
       setSyncFailing(false)
       return { status: "done", result }
     } catch (err) {
@@ -459,7 +528,7 @@ export function useConversations() {
         return { status: "failed" }
       }
       // The server refused (4xx): nothing was forgotten, so put the chats back.
-      for (const id of ids) clearTombstone(id)
+      for (const id of targetIds) clearTombstone(id)
       setConversations((prev) => {
         const have = new Set(prev.map((c) => c.id))
         const next = [...removed.filter((c) => !have.has(c.id)), ...prev].sort((a, b) => b.updatedAt - a.updatedAt)
@@ -488,15 +557,16 @@ export function useConversations() {
   }, [forget])
 
   const replaceMessages = useCallback((convoId: string, newMessages: ChatMessage[]) => {
+    const apply = (c: Conversation): Conversation =>
+      markPrivate({ ...c, messages: newMessages, updatedAt: Date.now() })
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) =>
-        c.id === convoId ? markPrivate({ ...c, messages: newMessages, updatedAt: Date.now() }) : c,
-      )
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   /** Apply a compressed history summary, preserving any messages appended after
    *  the snapshot the compression ran on (e.g. the in-flight turn). Reads the
@@ -505,34 +575,40 @@ export function useConversations() {
    *  instead of wholesale-overwriting and wiping the live turn (CR-003). */
   const mergeCompressedHistory = useCallback(
     (convoId: string, compressed: ChatMessage[], originalCount: number) => {
-      setConversations((prev) => {
-        const target = prev.find((c) => c.id === convoId)
+      const applyMerge = (c: Conversation): Conversation | null => {
         // Skip if the list shrank below the snapshot (cleared/replaced under us)
         // — the compression is stale; don't corrupt the conversation.
-        if (!target || target.messages.length < originalCount) return prev
-        const tail = target.messages.slice(originalCount)
-        const merged = [...compressed, ...tail]
-        const next = prev.map((c) =>
-          c.id === convoId ? { ...c, messages: merged, updatedAt: Date.now() } : c,
-        )
-        const updated = next.find((c) => c.id === convoId)
-        persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
+        if (c.messages.length < originalCount) return null
+        const tail = c.messages.slice(originalCount)
+        return { ...c, messages: [...compressed, ...tail], updatedAt: Date.now() }
+      }
+      if (draftRef.current?.id === convoId) {
+        editDraft(convoId, (c) => applyMerge(c) ?? c)
+        return
+      }
+      setConversations((prev) => {
+        const target = prev.find((c) => c.id === convoId)
+        if (!target) return prev
+        const merged = applyMerge(target)
+        if (!merged) return prev
+        const next = prev.map((c) => (c.id === convoId ? merged : c))
+        persist(next, { convoId, server: { kind: "upsert", convo: merged } })
         return next
       })
     },
-    [persist],
+    [persist, editDraft],
   )
 
   const clearMessages = useCallback((convoId: string) => {
+    const apply = (c: Conversation): Conversation => ({ ...c, messages: [], updatedAt: Date.now() })
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) =>
-        c.id === convoId ? { ...c, messages: [], updatedAt: Date.now() } : c,
-      )
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   // Reports this browser kept inside conversations before they were stored
   // once on the server go there now, once; each conversation keeps whatever
@@ -570,17 +646,29 @@ export function useConversations() {
   }, [])
 
   const rename = useCallback((convoId: string, newTitle: string) => {
+    const apply = (c: Conversation): Conversation => ({ ...c, title: newTitle, updatedAt: Date.now() })
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) =>
-        c.id === convoId ? { ...c, title: newTitle, updatedAt: Date.now() } : c
-      )
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   const archive = useCallback((convoId: string) => {
+    if (draftRef.current?.id === convoId) {
+      // Archiving a draft just leaves it. The selection move drops it, and
+      // nothing is written.
+      setConversations((prev) => {
+        setActiveId((current) => {
+          if (current !== convoId) return current
+          return prev.find((c) => !c.archived)?.id ?? null
+        })
+        return prev
+      })
+      return
+    }
     setConversations((prev) => {
       const next = prev.map((c) =>
         c.id === convoId ? { ...c, archived: true, updatedAt: Date.now() } : c
@@ -597,15 +685,15 @@ export function useConversations() {
   }, [persist])
 
   const unarchive = useCallback((convoId: string) => {
+    const apply = (c: Conversation): Conversation => ({ ...c, archived: false, updatedAt: Date.now() })
+    if (editDraft(convoId, apply)) return
     setConversations((prev) => {
-      const next = prev.map((c) =>
-        c.id === convoId ? { ...c, archived: false, updatedAt: Date.now() } : c
-      )
+      const next = prev.map((c) => (c.id === convoId ? apply(c) : c))
       const updated = next.find((c) => c.id === convoId)
       persist(next, { convoId, server: updated ? { kind: "upsert", convo: updated } : undefined })
       return next
     })
-  }, [persist])
+  }, [persist, editDraft])
 
   const archivedCount = useMemo(
     () => conversations.filter((c) => c.archived).length,
@@ -628,6 +716,20 @@ export function useConversations() {
   const bulkArchive = useCallback((ids: string[]) => {
     if (ids.length === 0) return
     const idSet = new Set(ids)
+    const draftId = draftRef.current?.id
+    const archivingDraft = draftId !== undefined && idSet.delete(draftId)
+    if (idSet.size === 0) {
+      if (!archivingDraft) return
+      // The only id was the draft. Leave it by moving the selection; the
+      // draft effect drops it, and the saved list is not rewritten.
+      setConversations((prev) => {
+        setActiveId((current) => (
+          current === draftId ? (prev.find((c) => !c.archived)?.id ?? null) : current
+        ))
+        return prev
+      })
+      return
+    }
     setConversations((prev) => {
       const next = prev.map((c) =>
         idSet.has(c.id) ? { ...c, archived: true, updatedAt: Date.now() } : c
@@ -637,7 +739,8 @@ export function useConversations() {
         if (idSet.has(c.id)) enqueueServer(c.id, { kind: "upsert", convo: c })
       }
       setActiveId((currentId) => {
-        if (!currentId || !idSet.has(currentId)) return currentId
+        const leavingDraft = archivingDraft && currentId === draftId
+        if (!leavingDraft && (!currentId || !idSet.has(currentId))) return currentId
         const firstActive = next.find((c) => !c.archived)
         return firstActive?.id ?? null
       })

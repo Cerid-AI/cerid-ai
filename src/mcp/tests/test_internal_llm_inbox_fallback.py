@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Cerid AI. All rights reserved.
 # SPDX-License-Identifier: FSL-1.1-ALv2
 
-"""A failed local call on an inbox stage is an error, not a cloud retry.
+"""A failed local call on an inbox stage falls back to the cloud like any stage.
 
-The fallback re-sends the identical payload — the mail body — to OpenRouter.
-Inbox stages never do that unless CERID_INBOX_CLOUD_FALLBACK=true, and the
-global ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false still wins over that flag.
+The fallback re-sends the mail body to OpenRouter through ``call_llm``, which
+masks its key-PII and secret spans (the masked cloud fallback). The global
+ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false, which the local-only profile sets, still
+keeps it on the machine.
 """
 from __future__ import annotations
 
@@ -44,7 +45,6 @@ def cloud(monkeypatch) -> AsyncMock:
     monkeypatch.setattr(mod.config, "INTERNAL_LLM_MODEL", "", raising=False)
     monkeypatch.setattr(mod.config, "INTERNAL_LLM_PROVIDER", "ollama", raising=False)
     monkeypatch.setattr(mod.config, "ALLOW_CLOUD_EGRESS_WHEN_LOCAL", True, raising=False)
-    monkeypatch.setattr(mod.config, "INBOX_CLOUD_FALLBACK", False, raising=False)
     monkeypatch.delenv("PROVIDER_STAGE_INBOX_TRIAGE", raising=False)
     monkeypatch.delenv("HOST_RECOMMENDED_LOCAL_BACKEND", raising=False)
     spy = AsyncMock(return_value="cloud-reply")
@@ -53,27 +53,19 @@ def cloud(monkeypatch) -> AsyncMock:
 
 
 @pytest.mark.parametrize("stage", ["inbox_triage", "inbox_triage_review", "inbox_triage_escalate", "inbox_triage_draft"])
-async def test_an_inbox_stage_does_not_fall_back_to_the_cloud(cloud, stage, caplog):
-    caplog.set_level(logging.ERROR, logger="core.utils.internal_llm")
-    with pytest.raises(RuntimeError, match=stage):
-        await mod._call_ollama([{"role": "user", "content": "mail body"}], temperature=0, max_tokens=5, stage=stage)
-    cloud.assert_not_awaited()
-    assert any(stage in r.getMessage() for r in caplog.records), "the stage's failure is its recorded outcome"
-
-
-async def test_the_flag_allows_the_inbox_fallback(cloud, monkeypatch):
-    monkeypatch.setattr(mod.config, "INBOX_CLOUD_FALLBACK", True, raising=False)
-    reply = await mod._call_ollama([{"role": "user", "content": "mail body"}], temperature=0, max_tokens=5, stage="inbox_triage")
+async def test_an_inbox_stage_falls_back_to_the_cloud(cloud, stage):
+    reply = await mod._call_ollama([{"role": "user", "content": "mail body"}], temperature=0, max_tokens=5, stage=stage)
     assert reply == "cloud-reply"
     cloud.assert_awaited_once()
 
 
-async def test_the_global_switch_still_wins_over_the_flag(cloud, monkeypatch):
-    monkeypatch.setattr(mod.config, "INBOX_CLOUD_FALLBACK", True, raising=False)
+async def test_the_global_switch_keeps_the_inbox_local(cloud, monkeypatch, caplog):
     monkeypatch.setattr(mod.config, "ALLOW_CLOUD_EGRESS_WHEN_LOCAL", False, raising=False)
-    with pytest.raises(RuntimeError):
+    caplog.set_level(logging.ERROR, logger="core.utils.internal_llm")
+    with pytest.raises(RuntimeError, match="inbox_triage"):
         await mod._call_ollama([{"role": "user", "content": "mail body"}], temperature=0, max_tokens=5, stage="inbox_triage")
     cloud.assert_not_awaited()
+    assert any("inbox_triage" in r.getMessage() for r in caplog.records)
 
 
 async def test_other_stages_keep_the_fallback(cloud):
@@ -85,11 +77,11 @@ async def test_other_stages_keep_the_fallback(cloud):
 async def test_the_triage_pass_records_the_failure_as_the_stage_outcome(cloud, caplog, monkeypatch):
     """Through call_internal_llm under local-only: every rung fails, nothing
     reaches the cloud, and the thread is held for review with each failure
-    logged under its stage. (Under hybrid the ladder's frontier rung is a
-    cloud call by design; that is escalation, not this fallback.)"""
+    logged under its stage."""
     from core.agents.inbox_triage import _categorize_thread
 
     monkeypatch.setattr(mod.config, "CERID_ENVIRONMENT_PROFILE", "local-only", raising=False)
+    monkeypatch.setattr(mod.config, "ALLOW_CLOUD_EGRESS_WHEN_LOCAL", False, raising=False)
 
     class _Msg:
         title = "Note"

@@ -278,23 +278,18 @@ def delete_junk_entities(
 ) -> int:
     """DETACH DELETE Entity nodes by canonical_id, batched via UNWIND.
 
-    Returns the number of nodes actually deleted. A canonical_id that no
-    longer matches (e.g. deleted between selection and apply) is simply
-    not counted — not an error.
+    Facts whose every HAS_FACT owner is in the batch are deleted in the
+    same statement. A fact another entity still owns is left in place.
+    Returns the number of entity nodes actually deleted. A canonical_id
+    that no longer matches (e.g. deleted between selection and apply) is
+    simply not counted — not an error.
     """
+    from app.db.neo4j.facts import delete_entities_cascading_facts  # noqa: PLC0415
+
     deleted = 0
     with driver.session() as session:
         for batch in _chunked(canonical_ids, batch_size):
-            result = session.run(
-                "UNWIND $ids AS cid "
-                "MATCH (e:Entity {canonical_id: cid}) "
-                "DETACH DELETE e "
-                "RETURN count(e) AS n",
-                ids=batch,
-            )
-            row = result.single()
-            if row is not None:
-                deleted += int(row["n"])
+            deleted += delete_entities_cascading_facts(session, batch)
     return deleted
 
 

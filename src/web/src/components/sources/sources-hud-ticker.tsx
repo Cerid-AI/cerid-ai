@@ -18,6 +18,7 @@
 import { AlertCircle, Loader2 } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
 import { fetchKnowledgeStats, type KnowledgeStats } from "@/lib/api/knowledge-stats"
+import { KNOWLEDGE_STATS_QUERY_KEY } from "@/lib/invalidate-knowledge-counts"
 import { listSources, type SourceRecord } from "@/lib/api/sources"
 import {
   anySyncActive,
@@ -31,7 +32,7 @@ const TOTAL_SOURCE_KINDS = 22
 
 export function SourcesHudTicker() {
   const { data: stats, isError: statsError } = useQuery<KnowledgeStats>({
-    queryKey: ["knowledge-stats"],
+    queryKey: KNOWLEDGE_STATS_QUERY_KEY,
     queryFn: fetchKnowledgeStats,
     refetchInterval: 30_000,
     staleTime: 25_000,
@@ -87,7 +88,11 @@ export function SourcesHudTicker() {
   return (
     <div className="flex items-center justify-between border-b border-border/40 bg-card/20 px-4 py-1.5 text-label-xs text-muted-foreground">
       <div className="flex items-center gap-4">
-        <Stat label="artifacts" value={stats.nodes.artifacts.toLocaleString()} />
+        <Stat
+          label="artifact nodes"
+          value={stats.nodes.artifacts.toLocaleString()}
+          title="Every Artifact node in the knowledge base, including machine-named files."
+        />
         <Stat label="/min" value={ingestionRatePerMin.toFixed(1)} />
         <Stat
           label="median connect"
@@ -115,16 +120,17 @@ export function SourcesHudTicker() {
         ))}
       </div>
       <Stat
-        label="kinds"
-        value={`${stats.diversity.source_kinds} / ${TOTAL_SOURCE_KINDS}`}
+        label="source kinds"
+        value={`${stats.diversity.source_kinds} of ${TOTAL_SOURCE_KINDS}`}
+        title="Distinct source kinds on connected sources, out of 22 catalog kinds."
       />
     </div>
   )
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
-    <span className="flex items-baseline gap-1">
+    <span className="flex items-baseline gap-1" title={title}>
       <span
         key={value}
         className={cn(

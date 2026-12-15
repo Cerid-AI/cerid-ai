@@ -118,8 +118,11 @@ def _require_enabled() -> None:
 
 def _client_kwargs() -> dict[str, Any]:
     """Shared httpx.AsyncClient keyword arguments."""
+    from core.utils.tracing import attach_local_tracing_async
+
     return {
         "timeout": httpx.Timeout(_TIMEOUT, connect=_CONNECT_TIMEOUT),
+        "event_hooks": {"request": [attach_local_tracing_async]},
     }
 
 

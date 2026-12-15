@@ -25,11 +25,14 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import sys
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import numpy as np
+import pytest
 
 import config as cfg
 from app.processor.jobs import reembed_chunks
@@ -41,6 +44,17 @@ SERVING_MODEL = emb.serving_embedding_model()
 SERVING_VERSION = emb.serving_embedding_version()
 OLD_MODEL = "Snowflake/snowflake-arctic-embed-m-v1.5"
 OLD_VERSION = "Snowflake/snowflake-arctic-embed-m-v1.5"
+
+
+@pytest.fixture(autouse=True)
+def _pinned_serving_embedder(monkeypatch):
+    """Chunk writes are refused unless nomic serves; the code default is not nomic."""
+    monkeypatch.setattr(emb.config, "EMBEDDING_MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    emb._reset_serving_version_cache_for_testing()
+    monkeypatch.setattr(sys.modules[__name__], "SERVING_MODEL", emb.serving_embedding_model())
+    monkeypatch.setattr(sys.modules[__name__], "SERVING_VERSION", emb.serving_embedding_version())
+    yield
+    emb._reset_serving_version_cache_for_testing()
 
 
 def _make_job(**kwargs):
@@ -139,13 +153,16 @@ class TestSelectionAgainstMixedStamps:
             assert meta["embedding_model"] == SERVING_MODEL
             assert meta["embedding_model_version"] == SERVING_VERSION
 
-    def test_writers_name_the_serving_leg_not_the_onnx_pin(self, monkeypatch):
+    def test_writers_name_the_serving_leg_not_the_onnx_pin(self, monkeypatch, tmp_path):
         """Live shape: the local server embeds nomic while EMBEDDING_MODEL still
         names the Snowflake ONNX pin. The old writer stamped config.EMBEDDING_MODEL."""
         monkeypatch.setenv("EMBEDDINGS_PROVIDER", "quenchforge")
         monkeypatch.setenv("QUENCHFORGE_EMBED_MODEL", "nomic-embed-text-v1.5")
         monkeypatch.setenv("QUENCHFORGE_URL", "http://embed-server.test:11434")
         monkeypatch.setattr(emb.config, "EMBEDDING_MODEL", OLD_MODEL)
+        weights = tmp_path / "w.gguf"
+        weights.write_bytes(b"weights")
+        monkeypatch.setattr(emb.config, "EMBEDDING_WEIGHTS_PATH", str(weights))
         emb._reset_serving_version_cache_for_testing()
         monkeypatch.setattr(
             httpx, "get",
@@ -161,7 +178,7 @@ class TestSelectionAgainstMixedStamps:
         assert out.reembedded == 1
         assert coll.metadata_of("c1") == {
             "embedding_model": "nomic-embed-text-v1.5",
-            "embedding_model_version": "nomic-embed-text-v1.5@cerid-mlx-7",
+            "embedding_model_version": "nomic-embed-text-v1.5@" + hashlib.sha256(b"weights").hexdigest(),
         }
         emb._reset_serving_version_cache_for_testing()
 
@@ -304,6 +321,105 @@ class TestRestampOnly:
         assert coll.metadata_of("foreign")["embedding_model"] == OLD_MODEL
         for cid, vec in vectors.items():
             assert np.array_equal(coll.embedding_of(cid), vec)
+
+    def test_restamp_judges_a_layout_chunk_on_its_title_and_body(self, monkeypatch):
+        """The stored row wears a source header. The vector was computed from
+        the title and the body. Restamp must embed that string, and must not
+        restamp a vector from another model."""
+        monkeypatch.setattr(reembed_chunks, "get_embedding_function", lambda: fake_embed)
+        body = "Group what you learned."
+        title = "KJ method"
+        stored = f"Source: kj-method.md | Domain: coding\n\n{body}"
+        embedded = f"{title}\n\n{body}"
+        coll = FakeChromaCollection(cfg.collection_name("coding"), embedding_function=fake_embed)
+        coll.upsert(
+            ids=["layout", "foreign"],
+            documents=[stored, stored],
+            embeddings=[fake_embed([embedded])[0], _other_space(stored)],
+            metadatas=[
+                {
+                    "embed_form": "title_body",
+                    "embed_title": title,
+                    "element_type": "MarkdownSection",
+                    "embedding_model": OLD_MODEL,
+                    "embedding_model_version": OLD_VERSION,
+                },
+                {
+                    "embed_form": "title_body",
+                    "embed_title": title,
+                    "element_type": "MarkdownSection",
+                    "embedding_model": OLD_MODEL,
+                    "embedding_model_version": OLD_VERSION,
+                },
+            ],
+        )
+        vectors = {cid: coll.embedding_of(cid) for cid in ("layout", "foreign")}
+
+        out = _run(_make_job(domain="coding", restamp_only=True), FakeChromaClient([coll]))
+
+        assert out.in_serving_space == 1
+        assert out.out_of_serving_space == 1
+        assert out.unverifiable == 0
+        assert out.restamped == 1
+        assert out.reembedded == 0
+        assert coll.metadata_of("layout")["embedding_model"] == SERVING_MODEL
+        assert coll.metadata_of("layout")["embed_title"] == title
+        assert coll.metadata_of("foreign")["embedding_model"] == OLD_MODEL
+        for cid, vec in vectors.items():
+            assert np.array_equal(coll.embedding_of(cid), vec)
+
+    def test_restamp_judges_a_prechange_code_chunk_on_its_body(self, monkeypatch):
+        monkeypatch.setattr(reembed_chunks, "get_embedding_function", lambda: fake_embed)
+        body = "def answer():\n    return 1\n"
+        stored = f"Source: app.py | Domain: coding\n\n{body}"
+        coll = FakeChromaCollection(cfg.collection_name("coding"), embedding_function=fake_embed)
+        coll.upsert(
+            ids=["code", "drifted"],
+            documents=[stored, stored],
+            embeddings=[fake_embed([body])[0], _other_space(body)],
+            metadatas=[
+                {"element_type": "CodeFunction", "filename": "app.py"},
+                {"element_type": "CodeFunction", "filename": "app.py",
+                 "embedding_model": OLD_MODEL, "embedding_model_version": OLD_VERSION},
+            ],
+        )
+
+        out = _run(_make_job(domain="coding", restamp_only=True), FakeChromaClient([coll]))
+
+        assert out.in_serving_space == 1
+        assert out.out_of_serving_space == 1
+        assert out.restamped == 1
+        assert coll.metadata_of("drifted")["embedding_model"] == OLD_MODEL
+
+    def test_restamp_leaves_an_unrecoverable_prechange_title_unverifiable(self, monkeypatch):
+        """0.75 is the same-model wrong-text band. Do not restamp it and do
+        not count it as out of the serving space."""
+        import math
+
+        band = [0.75, math.sqrt(1.0 - 0.75 * 0.75), 0.0]
+
+        def embed(_texts: list[str]) -> list[list[float]]:
+            return [band for _ in _texts]
+
+        monkeypatch.setattr(reembed_chunks, "get_embedding_function", lambda: embed)
+        stored = "Source: kj-method.md | Domain: coding\n\nGroup what you learned."
+        coll = FakeChromaCollection(cfg.collection_name("coding"))
+        coll.upsert(
+            ids=["legacy"],
+            documents=[stored],
+            embeddings=[[1.0, 0.0, 0.0]],
+            metadatas=[{"element_type": "MarkdownSection", "filename": "kj-method.md", "headers": "{}"}],
+        )
+
+        out = _run(_make_job(domain="coding", restamp_only=True), FakeChromaClient([coll]))
+
+        assert out.unverifiable == 1
+        assert out.in_serving_space == 0
+        assert out.out_of_serving_space == 0
+        assert out.restamped == 0
+        assert coll.metadata_of("legacy") == {
+            "element_type": "MarkdownSection", "filename": "kj-method.md", "headers": "{}",
+        }
 
     def test_restamp_without_an_in_process_embedder_verifies_nothing(self, monkeypatch):
         """Store-side embedding (ChromaDB default model): there is no embedder

@@ -4,7 +4,6 @@
 import { Shield, Lock, Eye, EyeOff, AlertTriangle } from "lucide-react"
 import { Card, CardContent, CardHeader } from "@/components/ui/card"
 import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Switch } from "@/components/ui/switch"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -12,6 +11,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { SettingRow, AdvancedDisclosure, ReadOnlyEnvHint } from "@/components/settings/settings-primitives"
 import { getDef } from "@/lib/settings-registry"
+import type { SettingsCategoryPageProps } from "./page-props"
 import { useSettings } from "@/hooks/use-settings"
 import { DataEgressSection } from "@/components/settings/data-egress-section"
 import {
@@ -19,7 +19,6 @@ import {
   PRIVATE_MODE_LEVELS,
   PRIVATE_MODE_WITHHOLDS_COLUMNS,
 } from "@/lib/private-mode-levels"
-import type { SettingsCategoryPageProps } from "./page-props"
 
 // ── Private Mode level metadata ───────────────────────────────────────────────
 // Copy comes from the shared contract (private-mode-levels.json); only the
@@ -44,7 +43,7 @@ const LEVEL_META = PRIVATE_MODE_LEVELS.map((l) => ({
 // ── Private Mode section ──────────────────────────────────────────────────────
 
 function PrivateModeSection() {
-  const { privateModeLevel, changePrivateModeLevel } = useSettings()
+  const { privateModeLevel, privateModeFloor, changePrivateModeLevel } = useSettings()
   const def = getDef("privacy.mode.level")!
   const current = LEVEL_META.find((m) => m.value === privateModeLevel) ?? LEVEL_META[0]
   const CurrentIcon = current.icon
@@ -71,6 +70,12 @@ function PrivateModeSection() {
         <p className="text-label-xs text-muted-foreground">
           Scope: {def.scopeOfEffect.display}
         </p>
+        {privateModeFloor != null && privateModeFloor > 0 && (
+          <p className="text-label-xs text-muted-foreground" data-testid="private-mode-floor">
+            Your administrator requires at least Level {privateModeFloor}, so Private Mode stays at
+            Level {privateModeLevel} even if you choose a lower level.
+          </p>
+        )}
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {LEVEL_META.map((m) => {
             const Icon = m.icon
@@ -101,8 +106,9 @@ function PrivateModeSection() {
                         forgets that tab&apos;s private chats permanently, with anything they
                         produced, and keeps a receipt; when the last L4 tab closes, Private Mode
                         switches itself off. The scope is{" "}
-                        <strong>global for this server — all tabs and sessions</strong>. It does
-                        not block requests to the model provider.
+                        <strong>all tabs and sessions of one user</strong>: with multi-user sign-in
+                        each user has their own level, and on a single-user server it is the
+                        server&apos;s one level. It does not block requests to the model provider.
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
@@ -161,36 +167,6 @@ function PrivateModeSection() {
   )
 }
 
-// ── Retrieval Privacy section (Task 1.2e opt-in, made toggleable — 1.3c) ──────
-
-function RetrievalPrivacySection({ settings, patch }: Pick<SettingsCategoryPageProps, "settings" | "patch">) {
-  const enabled = settings.sensitive_domain_retrieval ?? false
-
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <span className="text-label-xs uppercase text-muted-foreground tracking-wider">Retrieval Privacy</span>
-      </CardHeader>
-      <CardContent className="density-stack">
-        <div className="flex items-center justify-between gap-4">
-          <div className="space-y-0.5">
-            <p className="text-sm font-medium">Include private domains (iMessage) in answers</p>
-            <p className="text-label-xs text-muted-foreground">
-              Off by default. Independent of Private Mode — enabling this lets retrieval surface
-              content from sensitive domains, such as iMessage, when answering.
-            </p>
-          </div>
-          <Switch
-            aria-label="Include private domains (iMessage) in answers"
-            checked={enabled}
-            onCheckedChange={(next) => void patch({ sensitive_domain_retrieval: next })}
-          />
-        </div>
-      </CardContent>
-    </Card>
-  )
-}
-
 // ── Data protection section ───────────────────────────────────────────────────
 
 function DataProtectionSection() {
@@ -225,13 +201,13 @@ function DataProtectionSection() {
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
-export default function PrivacyCategory({ settings, patch }: SettingsCategoryPageProps) {
-  return (
-    <div className="density-stack">
-      <PrivateModeSection />
-      <RetrievalPrivacySection settings={settings} patch={patch} />
-      <DataEgressSection />
-      <DataProtectionSection />
-    </div>
-  )
-}
+// Every settings category takes the page props; this one reads its own state.
+const PrivacyCategory: (props: SettingsCategoryPageProps) => React.JSX.Element = () => (
+  <div className="density-stack">
+    <PrivateModeSection />
+    <DataEgressSection />
+    <DataProtectionSection />
+  </div>
+)
+
+export default PrivacyCategory

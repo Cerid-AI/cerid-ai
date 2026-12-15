@@ -888,20 +888,31 @@ def import_memories(driver, sync_dir: str | None = None) -> dict[str, Any]:
     return {"memories_merged": memories_merged, "edges_merged": edges_merged}
 
 
+# One statement. An empty subjects list falls back to props.subject_id.
+# A row with neither does not MERGE a :Fact: the WHERE drops the row before
+# the node is created, so import cannot leave a fact with no HAS_FACT.
 _IMPORT_FACT = """
-MERGE (f:Fact {uid: $uid})
-SET f += $props
-WITH f
-UNWIND (CASE WHEN size($subjects) = 0 THEN [null] ELSE $subjects END) AS sid
-FOREACH (_ IN CASE WHEN sid IS NULL THEN [] ELSE [1] END |
-  MERGE (s:Entity {canonical_id: sid})
-  MERGE (s)-[:HAS_FACT]->(f)
-)
-WITH DISTINCT f
-OPTIONAL MATCH (a:Artifact {id: $source})
+WITH $uid AS uid, $props AS props, $subjects AS subjects, $objects AS objects, $source AS source
+WITH uid, props, subjects, objects, source,
+     CASE
+       WHEN size(subjects) > 0 THEN subjects
+       WHEN props.subject_id IS NOT NULL AND props.subject_id <> '' THEN [props.subject_id]
+       ELSE []
+     END AS linked_subjects
+WITH uid, props, objects, source,
+     [s IN linked_subjects WHERE s IS NOT NULL AND s <> ''] AS linked
+WHERE size(linked) > 0
+MERGE (f:Fact {uid: uid})
+SET f += props
+WITH f, linked, objects, source
+UNWIND linked AS sid
+MERGE (s:Entity {canonical_id: sid})
+MERGE (s)-[:HAS_FACT]->(f)
+WITH DISTINCT f, objects, source
+OPTIONAL MATCH (a:Artifact {id: source})
 FOREACH (_ IN CASE WHEN a IS NULL THEN [] ELSE [1] END | MERGE (a)-[:FACT]->(f))
-WITH f
-UNWIND (CASE WHEN size($objects) = 0 THEN [null] ELSE $objects END) AS oid
+WITH DISTINCT f, objects
+UNWIND (CASE WHEN size(objects) = 0 THEN [null] ELSE objects END) AS oid
 FOREACH (_ IN CASE WHEN oid IS NULL THEN [] ELSE [1] END |
   MERGE (o:Entity {canonical_id: oid})
   MERGE (f)-[:FACT_OBJECT]->(o)

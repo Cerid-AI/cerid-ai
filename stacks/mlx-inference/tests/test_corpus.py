@@ -39,9 +39,17 @@ def test_a_model_name_has_one_tool_format_in_every_catalog():
         assert spec.get("tool_format") == MODELS[name].get("tool_format"), f"{name} in {catalog}"
 
 
+# qwen3.8-27b speaks qwen3_coder, the format the qwen3.5 corpora already pin.
+# Its own replies are not in the tree: capture_corpus.py posts to the running
+# server, and recording this row must not call that server.
+HOST_CORPUS_LATER = {"qwen3.8-27b"}
+
+
 def test_every_chat_model_with_a_tool_format_has_a_corpus():
-    with_tools = {name for name, spec in MODELS.items() if spec.get("tool_format")}
+    with_tools = {name for name, spec in MODELS.items() if spec.get("tool_format")} - HOST_CORPUS_LATER
     assert with_tools == {f.stem for f in FILES}
+    # Only a host catalog (models.json) carries these rows; the public tree has none.
+    assert {MODELS[name]["tool_format"] for name in HOST_CORPUS_LATER & MODELS.keys()} <= {"qwen3_coder"}
 
 
 def test_every_corpus_covers_the_required_cases():

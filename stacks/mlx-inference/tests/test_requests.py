@@ -266,7 +266,101 @@ def test_harmony_forced_call_comes_after_the_analysis(harmony):
     assert enc.decode(required["then"]) == "<|start|>assistant<|channel|>commentary to=functions."
 
 
+# -- thinking (Qwen3.8, only when the caller names an effort) -------------------------
+
+
+class _Effort:
+    def __init__(self, effort="medium", asked=False):
+        self.effort = effort
+        self.effort_asked = asked
+
+
+def test_effort_asked_is_false_until_the_caller_names_one():
+    assert serve.effort_asked({}) is False
+    assert serve.effort_asked({"reasoning": {}}) is False
+    assert serve.effort_asked({"reasoning": "high"}) is False
+    assert serve.effort_asked({"reasoning_effort": None}) is False
+    assert serve.effort_asked({"think": True}) is False
+    assert serve.effort_asked({"think": 1}) is False
+
+
+@pytest.mark.parametrize("body", [
+    {"reasoning_effort": "high"},
+    {"reasoning_effort": "none"},
+    {"reasoning_effort": ""},
+    {"reasoning": {"effort": "low"}},
+    {"reasoning": {"effort": None, "x": 1}, "think": "high"},
+    {"think": "medium"},
+    {"think": ""},
+])
+def test_effort_asked_is_true_when_a_field_names_one(body):
+    assert serve.effort_asked(body) is True
+
+
+def test_thinking_for_stays_off_unless_the_catalog_and_the_caller_both_ask():
+    asked = _Effort(asked=True)
+    assert serve.thinking_for({}, asked) is None
+    assert serve.thinking_for({"thinking": False}, asked) is None
+    assert serve.thinking_for({"thinking": True}, _Effort(asked=False)) is None
+    assert serve.thinking_for({"thinking": True}, object()) is None
+    assert serve.thinking_for({"thinking": True}, _Effort("low", True)) == "low"
+    assert serve.thinking_for({"thinking": True}, _Effort("medium", True)) == "medium"
+    assert serve.thinking_for({"thinking": True}, _Effort("high", True)) == "xhigh"
+    assert serve.thinking_for({"thinking": True}, _Effort("nope", True)) == "medium"
+
+
+def test_a_named_effort_turns_thinking_on_at_the_template_level():
+    tok = FakeTokenizer()
+    serve.chat_plan("qwen3_coder", tok, USER, None, None, thinking="xhigh")
+    assert tok.calls == [{"enable_thinking": True, "reasoning_effort": "xhigh"}] * 2
+    tok = FakeTokenizer()
+    serve.chat_plan("qwen3_coder", tok, USER, [TOOL], "auto", thinking="low")
+    assert tok.calls == [{"enable_thinking": True, "reasoning_effort": "low", "tools": [TOOL]}] * 2
+
+
+def test_job_starts_with_no_effort_asked():
+    job = serve.GenJob("n", None, "p", False, 8, 0.0, None)
+    assert job.effort == "medium" and job.effort_asked is False
+    chat = serve.ChatJob("n", [], None, "auto", 8, 0.0, None)
+    assert chat.effort_asked is False
+
+
 # -- options ------------------------------------------------------------------------
+
+
+def test_options_num_predict_past_the_ceiling_is_the_ceiling_not_the_default():
+    # A request for 9000 tokens once came back cut at 256 with done_reason "length".
+    assert serve._options({})[0] == 256
+    assert serve._options({"options": {"num_predict": 1200}})[0] == 1200
+    assert serve._options({"options": {"num_predict": serve.V1_MAX_TOKENS}})[0] == serve.V1_MAX_TOKENS
+    assert serve._options({"options": {"num_predict": serve.V1_MAX_TOKENS + 1}})[0] == serve.V1_MAX_TOKENS
+    assert serve._options({"num_predict": 20000})[0] == serve.V1_MAX_TOKENS
+    # Ollama's -1 (no limit) and -2 (fill the context) ask for as much as there is.
+    assert serve._options({"options": {"num_predict": -1}})[0] == serve.V1_MAX_TOKENS
+    assert serve._options({"options": {"num_predict": -2}})[0] == serve.V1_MAX_TOKENS
+    assert serve._options({"options": {"num_predict": 0}})[0] == 256
+    assert serve._options({"options": {"num_predict": "lots"}})[0] == 256
+
+
+def test_options_cut_num_predict_to_the_given_cap():
+    assert serve._options({"options": {"num_predict": 9000}}, cap=8192)[0] == 8192
+    assert serve._options({"options": {"num_predict": 9000}}, cap=32768)[0] == 9000
+    assert serve._options({"options": {"num_predict": 40000}}, cap=32768)[0] == 32768
+    assert serve._options({"options": {"num_predict": -1}}, cap=32768)[0] == 32768
+    assert serve._options({"options": {"num_predict": -2}}, cap=32768)[0] == 32768
+    assert serve._options({"num_predict": 100}, cap=32768)[0] == 100
+    assert serve._options({})[0] == 256
+
+
+def test_v1_options_reject_max_tokens_past_the_given_cap():
+    assert serve._v1_options({"max_tokens": 9000}, cap=32768)[0] == 9000
+    assert serve._v1_options({"max_tokens": 8192}, cap=8192)[0] == 8192
+    with pytest.raises(serve.BadRequest, match="from 1 to 8192"):
+        serve._v1_options({"max_tokens": 8193}, cap=8192)
+    with pytest.raises(serve.BadRequest, match="from 1 to 32768"):
+        serve._v1_options({"max_tokens": 32769}, cap=32768)
+    with pytest.raises(serve.BadRequest, match=f"from 1 to {serve.V1_MAX_TOKENS}"):
+        serve._v1_options({"max_tokens": serve.V1_MAX_TOKENS + 1})
 
 
 def test_v1_options():

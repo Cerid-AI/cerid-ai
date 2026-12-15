@@ -222,6 +222,7 @@ class WikiRefreshJob(BaseJob):
                 exc,
                 context={"entity_slug": self._entity_slug},
             )
+            await self._record_failure()
             raise
 
         # A skip writes no summary, so nothing here stamps summary_updated_at
@@ -339,12 +340,34 @@ class WikiRefreshJob(BaseJob):
                 driver,
                 self._entity_slug,
                 datetime.now(tz=timezone.utc).isoformat(),
+                reason,
             )
         except Exception as exc:  # noqa: BLE001 — bookkeeping only
             log_swallowed_error(
                 "processor.wiki_refresh.mark_attempt",
                 exc,
                 context={"entity_slug": self._entity_slug, "reason": reason},
+            )
+
+    async def _record_failure(self) -> None:
+        """Count a failed run so the contradiction resolver can stop retrying
+        an entity that keeps failing (``WIKI_REFRESH_MAX_FAILURES``).
+
+        Best-effort: must never mask the original exception.
+        """
+        try:
+            from app.db.neo4j.wiki import record_refresh_failure
+            from app.deps import get_neo4j
+
+            driver = get_neo4j()
+            if driver is None:
+                return
+            await asyncio.to_thread(record_refresh_failure, driver, self._entity_slug)
+        except Exception as exc:  # noqa: BLE001 — bookkeeping only
+            log_swallowed_error(
+                "processor.wiki_refresh.record_failure",
+                exc,
+                context={"entity_slug": self._entity_slug},
             )
 
     # ------------------------------------------------------------------
@@ -385,8 +408,14 @@ class WikiRefreshJob(BaseJob):
         if not source_artifacts:
             return {"skipped": "no_source_artifacts"}
 
-        # Collect chunks from ChromaDB for the entity's artifact set
-        artifact_ids = [s["artifact_id"] for s in source_artifacts if s.get("artifact_id")]
+        # Collect chunks from ChromaDB for the entity's artifact set: not from
+        # a read-locked domain, nor text stored unmasked awaiting the span sweep.
+        from core.privacy.store import derived_blocked
+
+        artifact_ids = [
+            s["artifact_id"] for s in source_artifacts
+            if s.get("artifact_id") and not derived_blocked(s["artifact_id"], s.get("domain") or "")
+        ]
         chunk_texts = await asyncio.to_thread(
             self._fetch_entity_chunks, chroma_client, artifact_ids, self._entity_slug
         )
@@ -593,6 +622,7 @@ class WikiRefreshJob(BaseJob):
         from config.taxonomy import DOMAINS, collection_name  # type: ignore[import]
         from core.forget.read_filter import visible
         from core.forget.registry import forgotten_ids
+        from utils.domain_privacy import KEY_PII_DOMAINS, domain_slug
 
         gone_artifacts = forgotten_ids("artifact")
         artifact_ids = [a for a in artifact_ids if a not in gone_artifacts]
@@ -602,6 +632,8 @@ class WikiRefreshJob(BaseJob):
         for domain in DOMAINS:
             if len(texts) >= max_chunks:
                 break
+            if domain_slug(domain) in KEY_PII_DOMAINS:
+                continue
             try:
                 coll = chroma_client.get_collection(name=collection_name(domain))
             except Exception:  # noqa: BLE001 — missing collection is a valid skip
@@ -626,6 +658,8 @@ class WikiRefreshJob(BaseJob):
                     )
                 ])
                 for row in rows:
+                    if row.get("derived_held") == "true":
+                        continue
                     doc_id, doc = row["chunk_id"], row["document"]
                     if doc_id not in seen_ids and doc:
                         seen_ids.add(doc_id)

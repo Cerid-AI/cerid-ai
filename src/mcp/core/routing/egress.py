@@ -21,9 +21,18 @@ REFUSAL = "the local-only profile sends nothing off this machine"
 class EgressRefused(RuntimeError):
     """A call that would leave the host was refused by the egress rule."""
 
-    def __init__(self, what: str) -> None:
-        super().__init__(f"{what} refused: {REFUSAL}")
+    def __init__(self, what: str, reason: str = REFUSAL) -> None:
+        super().__init__(f"{what} refused: {reason}")
         self.what = what
+
+
+def registry_fault() -> str:
+    """Why masking cannot work now, or "": an unusable known-value registry is a
+    system fault, so nothing leaves the host until it is fixed."""
+    from core.privacy.registry import known_values
+
+    state = known_values()
+    return "" if state.ready else f"the span registry is unavailable ({state.reason})"
 
 
 def cloud_egress_refused() -> str:
@@ -31,16 +40,18 @@ def cloud_egress_refused() -> str:
 
     Either signal of the profile refuses: the profile itself, or the flag it
     sets at boot (``ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false``, which is also how a
-    cloud profile resolved down to local-only arrives).
+    cloud profile resolved down to local-only arrives). So does a span registry
+    that cannot be read: outbound text could not be masked.
     """
     if getattr(config, "CERID_ENVIRONMENT_PROFILE", "") == "local-only":
         return REFUSAL
     if not getattr(config, "ALLOW_CLOUD_EGRESS_WHEN_LOCAL", True):
         return f"{REFUSAL} (ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false)"
-    return ""
+    return registry_fault()
 
 
 def require_cloud_egress(what: str) -> None:
     """Raise :class:`EgressRefused` naming *what* when the rule forbids egress."""
-    if cloud_egress_refused():
-        raise EgressRefused(what)
+    refused = cloud_egress_refused()
+    if refused:
+        raise EgressRefused(what, refused)

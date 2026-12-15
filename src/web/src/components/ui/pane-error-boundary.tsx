@@ -3,7 +3,7 @@
 
 import { Component, type ErrorInfo, type ReactNode } from "react"
 import type { QueryClient } from "@tanstack/react-query"
-import { addBreadcrumb, captureException } from "@sentry/react"
+import { addBreadcrumb, captureException } from "@/lib/sentry"
 import { AlertTriangle, RefreshCw } from "lucide-react"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -31,16 +31,15 @@ export class PaneErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: Error, info: ErrorInfo) {
     const label = this.props.label ?? "unknown"
     console.error(`[PaneErrorBoundary: ${label}]`, error, info)
-    addBreadcrumb({
-      category: "pane-error-boundary",
-      message: `${label} caught render error`,
-      level: "error",
-      data: { pane: label, componentStack: info.componentStack?.slice(0, 500) },
-    })
-    captureException(error, {
-      tags: { pane: label, error_class: "render_crash" },
-      extra: { componentStack: info.componentStack },
-    })
+    addBreadcrumb(
+      "pane-error-boundary",
+      `${label} caught render error`,
+      { pane: label, componentStack: info.componentStack?.slice(0, 500) },
+      "error",
+    )
+    // extra stays on the Sentry path. The no-DSN log keeps message, name,
+    // stack, path, release, and timestamp, and drops this object.
+    captureException(error, { pane: label, error_class: "render_crash" })
   }
 
   handleRetry = () => {

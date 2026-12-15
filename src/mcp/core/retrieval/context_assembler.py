@@ -78,11 +78,39 @@ def _facet_coverage(doc_terms_set: frozenset[str], facet_terms_set: frozenset[st
     return overlap / len(facet_terms_set)
 
 
+def _reference_citation(row: dict[str, Any]) -> str:
+    """The sentence a gone reference adds. Empty when the file is still current."""
+    if str(row.get("reference_state") or "") != "gone":
+        return ""
+    from core.agents.query_agent import FILE_NO_LONGER_CURRENT
+
+    return FILE_NO_LONGER_CURRENT
+
+
 def _render_block(r: dict[str, Any]) -> str:
     """The text one result contributes to the context."""
     header = f"[Source: {r.get('filename', 'unknown')} | Domain: {r.get('domain', 'unknown')}]"
     note = history_note(r)
-    return f"{header}\n{r.get('content', '')}" + (f"\n{note}" if note else "")
+    body = f"{header}\n{r.get('content', '')}"
+    if note:
+        body = f"{body}\n{note}"
+    citation = _reference_citation(r)
+    if citation:
+        body = f"{body}\n{citation}"
+    return body
+
+
+def _assembled_source(r: dict[str, Any]) -> dict[str, Any]:
+    """The source the caller receives. A gone reference carries the citation."""
+    citation = _reference_citation(r)
+    if not citation:
+        return r
+    cited = dict(r)
+    cited["citation"] = citation
+    content = str(r.get("content") or "")
+    if citation not in content:
+        cited["content"] = f"{content}\n{citation}" if content else citation
+    return cited
 
 
 def intelligent_assemble(
@@ -171,7 +199,7 @@ def intelligent_assemble(
                 if cov >= 0.3:
                     facets_covered[fi] = True
 
-    sources = [results[idx] for idx in selected_indices]
+    sources = [_assembled_source(results[idx]) for idx in selected_indices]
 
     covered_count = sum(1 for c in facets_covered if c)
     coverage_metadata = {

@@ -20,20 +20,28 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-REPORTS_DIR="${SCRIPT_DIR}/reports"
+REPORTS_DIR="${CERID_SMOKE_REPORTS_DIR:-${SCRIPT_DIR}/reports}"
+E2E_DIR="${CERID_SMOKE_E2E_DIR:-${SCRIPT_DIR}/e2e}"
+# The CDP script writes its state file here too.
+export CERID_SMOKE_REPORTS_DIR="$REPORTS_DIR"
 
 usage() {
   cat <<'USAGE'
 Usage: desktop-smoke.sh [--reset] [--help]
 
-  --reset   Remove this Mac's saved connection.json, secrets/, and Local
-            Storage (where the cerid-desktop-setup-complete flag lives,
-            independent of the connection state) before the run, to force
-            the packaged app back through its first-run flow. Only ever
-            acts on an app that is actually installed.
+  --reset   Clear connection.json, secrets/ and Local Storage (where the
+            cerid-desktop-setup-complete flag lives) in the run's own
+            throwaway user-data dir, to force the first-run flow. The app is
+            launched with CERID_DESKTOP_USER_DATA_DIR pointing at that dir,
+            so this Mac's real Application Support data is never read or
+            changed. Only acts on an app that is actually installed.
   --help    Show this message.
 
 $CERID_APP overrides the app bundle path (default: /Applications/Cerid AI.app).
+The app is also launched with CERID_DESKTOP_SERVER_URL=$CERID_MCP_BASE, so it
+talks only to the stack BETA_TARGET names. It needs an app build that honours
+CERID_DESKTOP_USER_DATA_DIR / CERID_DESKTOP_SERVER_URL; the CDP script aborts
+with FAIL target-mismatch on one that does not.
 USAGE
 }
 
@@ -94,18 +102,31 @@ export CERID_API_KEY
 source "${SCRIPT_DIR}/lib/target.sh" || exit 2
 export CERID_MCP_BASE="${CERID_MCP_BASE:-$BETA_MCP_URL}"
 
-APP_SUPPORT_DIR="${HOME}/Library/Application Support/cerid-desktop"
+# The CDP script needs playwright from tests/beta/e2e. Check it BEFORE anything
+# is launched, so a missing install cannot leave an app running with nothing
+# driving it.
+if ! node -e 'require("node:module").createRequire(process.argv[1])("playwright")' "${E2E_DIR}/package.json" >/dev/null 2>&1; then
+  echo "FAIL precheck — the 'playwright' package does not resolve from ${E2E_DIR}" >&2
+  echo "  Install it:  (cd ${E2E_DIR} && npm install)" >&2
+  echo "  Nothing was launched." >&2
+  exit 2
+fi
+
+# The app runs against a throwaway userData dir and the named stack only. The
+# real ~/Library/Application Support/cerid-desktop is never read or changed.
+USER_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cerid-desktop-smoke.XXXXXX")" || exit 2
+export CERID_DESKTOP_USER_DATA_DIR="$USER_DATA_DIR"
+export CERID_DESKTOP_SERVER_URL="$CERID_MCP_BASE"
+LAUNCHED=false
 
 if $RESET; then
   # Local Storage holds the renderer's cerid-desktop-setup-complete flag
-  # (desktop-setup.tsx), which is independent of connection.json — a Mac
-  # can carry "setup already complete" from a prior run even when the
-  # connection itself was never actually saved (Task A1's bug), and that
-  # flag alone is enough to skip the first-run wizard on the next launch.
-  echo "--reset: removing ${APP_SUPPORT_DIR}/connection.json, its secrets/ directory, and its Local Storage"
-  rm -f "${APP_SUPPORT_DIR}/connection.json"
-  rm -rf "${APP_SUPPORT_DIR}/secrets"
-  rm -rf "${APP_SUPPORT_DIR}/Local Storage"
+  # (desktop-setup.tsx), independent of connection.json. The dir is fresh, so
+  # this is normally a no-op; it acts on the throwaway dir and nothing else.
+  echo "--reset: clearing connection.json, secrets/ and Local Storage in ${USER_DATA_DIR}"
+  rm -f "${USER_DATA_DIR}/connection.json"
+  rm -rf "${USER_DATA_DIR}/secrets"
+  rm -rf "${USER_DATA_DIR}/Local Storage"
 fi
 
 quit_app() {
@@ -117,8 +138,25 @@ quit_app() {
   pkill -9 -f "$PKILL_PATTERN" 2>/dev/null || true
 }
 
+# Runs on every exit path: stop the app, delete any conversation the run
+# created (API only, so it works even if the app never came back), then drop
+# the throwaway user-data dir. A failing exit status is preserved.
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  quit_app
+  if $LAUNCHED; then
+    node "${SCRIPT_DIR}/desktop/first-run.cdp.mjs" --stage=cleanup 2>&1 | tee -a "${RESULTS2:-${REPORTS_DIR}/desktop-smoke-cleanup.results}"
+    [[ ${PIPESTATUS[0]} -eq 0 ]] || rc=1
+  fi
+  [[ -n "${USER_DATA_DIR:-}" && -d "$USER_DATA_DIR" ]] && rm -rf "$USER_DATA_DIR"
+  exit "$rc"
+}
+trap on_exit EXIT
+
 launch_app() {
   local log="$1"
+  LAUNCHED=true
   "$BIN_PATH" --remote-debugging-port=9222 > "$log" 2>&1 &
   disown
 }

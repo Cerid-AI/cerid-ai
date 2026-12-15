@@ -159,6 +159,18 @@ def test_plist_renders_and_parses(tmp_path):
     assert plist["EnvironmentVariables"]["CERID_MLX_PORT"] == "11434"
 
 
+@pytest.mark.parametrize("name", ["cerid-mlx.plist.template", "com.sunrunner.cerid-mlx.plist"])
+def test_plists_carry_the_memory_budget_the_server_defaults_to(name):
+    path = Path(install.STACK) / "launchd" / name
+    if not path.exists():
+        pytest.skip(f"{name} is this host's own plist and is not in the public tree")
+    text = path.read_text()
+    env = plistlib.loads(text.replace("{{", "").replace("}}", "").encode())["EnvironmentVariables"]
+    assert serve.memory_budget(env) == serve.MEMORY_BUDGET_DEFAULTS
+    assert all(key in env for key in serve.MEMORY_BUDGET_ENV.values())
+    assert float(env["CERID_MLX_SWAPOUT_MAX_GB_PER_MIN"]) == serve.SWAPOUT_MAX_GB_PER_MIN == 1
+
+
 def test_plist_with_an_unfilled_placeholder_is_refused():
     with pytest.raises(SystemExit, match="LABEL"):
         install.render_plist("<string>{{LABEL}}</string>", {})
@@ -201,10 +213,30 @@ def test_refused_peers_are_read_from_the_server_log():
     assert install.refused_peers(log) == ["192.168.65.1"]
 
 
+def test_refused_peers_are_read_from_json_records():
+    log = "\n".join([
+        json.dumps({"time": "2026-11-24T00:00:00.000Z", "level": "info", "msg": "GET /api/version 200",
+                    "event": "http.request", "method": "GET", "path": "/api/version", "status": 200, "peer": "127.0.0.1"}),
+        json.dumps({"time": "2026-11-24T00:00:00.000Z", "level": "info", "msg": "GET /api/version 403",
+                    "event": "http.request", "status": 403, "peer": "192.168.65.1"}),
+        json.dumps({"peer": "10.1.1.1", "status": 403, "msg": "POST /api/chat 403"}),
+        json.dumps({"status": 404, "peer": "10.0.0.5"}),
+        '2026-10-09T00:00:00.000000Z 10.9.9.9 "GET /api/tags HTTP/1.1" 403 -',
+    ]) + "\n"
+    assert install.refused_peers(log) == ["10.1.1.1", "10.9.9.9", "192.168.65.1"]
+
+
 def test_the_server_logs_a_refusal_in_the_shape_install_reads(tmp_path, capsys):
-    # The probe finds the peer to allow by reading serve.py's own log line.
+    # The probe finds the peer to allow by reading serve.py's own log record.
     handler = serve.Handler.__new__(serve.Handler)
     handler.client_address = ("192.168.65.1", 5000)
     handler.requestline = "GET /api/version HTTP/1.1"
     handler.log_request(403)
-    assert install.refused_peers(capsys.readouterr().out) == ["192.168.65.1"]
+    out = capsys.readouterr().out
+    assert install.refused_peers(out) == ["192.168.65.1"]
+    record = json.loads(out.strip())
+    assert record["event"] == "http.request" and record["level"] == "info"
+    assert record["method"] == "GET" and record["path"] == "/api/version"
+    assert record["status"] == 403 and record["peer"] == "192.168.65.1" and "model" not in record
+    assert record["msg"] == "GET /api/version 403"
+    assert "ms" not in record

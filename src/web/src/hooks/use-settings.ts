@@ -6,6 +6,11 @@ import { logSwallowedError } from "@/lib/log-swallowed"
 import { fetchSettings, updateSettings, syncPreferences, fetchUserState, fetchPrivateMode, enablePrivateMode, disablePrivateMode } from "@/lib/api"
 import { getTabSessionId } from "@/hooks/use-private-session-wipe"
 import type { RagMode, RoutingMode, SettingsUpdate } from "@/lib/types"
+import {
+  CONTEXT_COMPRESSION_EVENT,
+  CONTEXT_COMPRESSION_KEY,
+  readContextCompression,
+} from "@/lib/context-compression"
 
 function readBool(key: string): boolean {
   try { return localStorage.getItem(key) === "true" } catch (err) { logSwallowedError(err, "localStorage.getItem", { key }); return false }
@@ -33,11 +38,31 @@ function persist(key: string, value: string): void {
 
 // ── Version-vector reconciliation (audit F-7) ───────────────────────────────
 // The server and each machine stamp `updatedAt` on every settings/preferences
-// write.  On hydrate we compare the local stamp against the server stamp and
-// pick the newer record; without this, any local write permanently shadows
-// changes from other machines.
+// write.  On hydrate we compare the local stamp against the server stamp.
+// A newer settings document wins per key: only keys actually stored in that
+// document replace a value the user set locally. GET /settings also returns
+// defaults for keys nobody saved; those must not ride along on updated_at.
+// Preferences are a separate document (user/state.json) with their own stamp.
 
 const SETTINGS_UPDATED_AT_KEY = "cerid-settings-updated-at"
+
+// write_settings / write_preferences stamp these onto the JSON document.
+// They are not operator-chosen values, so they do not count as persisted keys.
+const PERSISTED_DOCUMENT_META_KEYS = new Set(["updated_at", "machine_id"])
+
+/**
+ * Keys stored in a sync document (`user/settings.json` via GET /user-state
+ * `settings`, or `user/state.json` via `preferences`). Absent keys are
+ * defaults filled in by GET /settings, not explicit overrides.
+ */
+function persistedDocumentKeys(doc: unknown): Set<string> {
+  if (!doc || typeof doc !== "object") return new Set()
+  const keys = new Set<string>()
+  for (const key of Object.keys(doc as Record<string, unknown>)) {
+    if (!PERSISTED_DOCUMENT_META_KEYS.has(key)) keys.add(key)
+  }
+  return keys
+}
 
 /** Read local settings revision as epoch ms. Returns 0 if unset. */
 function readSettingsUpdatedAt(): number {
@@ -88,11 +113,13 @@ function useSyncedToggle(
    *
    * First-time setup (no local value yet): always accept.
    *
-   * Audit F-7: when `force=true`, caller has determined the server record is
-   * strictly newer than the local one via `updated_at` comparison, so we
-   * override the write-once guard and replace the local value.  Without this
-   * override, the first local write permanently shadowed cross-machine
-   * updates.
+   * Audit F-7: when `force=true`, this key is present in the persisted
+   * server settings document and that document's `updated_at` is strictly
+   * newer than the local stamp, so replace the local value. A newer
+   * document stamp alone is not enough — keys the server holds only as
+   * defaults must not clobber a value the user set locally. Without the
+   * force path, the first local write permanently shadowed cross-machine
+   * updates of keys that were actually saved.
    */
   const hydrate = useCallback((v: boolean, force: boolean = false) => {
     try {
@@ -118,6 +145,24 @@ export function useSettings() {
   const [memoryExtraction, toggleMemoryExtraction, hydrateMemory] = useSyncedToggle(
     "cerid-memory-extraction", "enable_memory_extraction",
   )
+  const [contextCompression, setContextCompression] = useState(readContextCompression)
+  useEffect(() => {
+    const onFlag = (event: Event) => {
+      const detail = (event as CustomEvent<boolean>).detail
+      if (typeof detail === "boolean") setContextCompression(detail)
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === CONTEXT_COMPRESSION_KEY && event.newValue !== null) {
+        setContextCompression(event.newValue === "true")
+      }
+    }
+    window.addEventListener(CONTEXT_COMPRESSION_EVENT, onFlag)
+    window.addEventListener("storage", onStorage)
+    return () => {
+      window.removeEventListener(CONTEXT_COMPRESSION_EVENT, onFlag)
+      window.removeEventListener("storage", onStorage)
+    }
+  }, [])
 
   const [showDashboard, setShowDashboard] = useState(() => readBool("cerid-show-dashboard"))
   const [routingMode, setRoutingModeState] = useState<RoutingMode>(() => {
@@ -196,6 +241,9 @@ export function useSettings() {
     } catch (err) { logSwallowedError(err, "localStorage.getItem", { key: "cerid-private-mode-level" }) }
     return 0
   })
+  // The operator's floor, named only while it is what holds the enforced level
+  // above the one this user asked for (multi-user mode).
+  const [privateModeFloor, setPrivateModeFloor] = useState<number | null>(null)
   // WB-37: mirrors privateModeLevel so the optimistic setters below can read
   // the pre-change value to revert to on a failed server write, without
   // adding privateModeLevel to their useCallback deps (they intentionally
@@ -217,12 +265,13 @@ export function useSettings() {
     hydratedRef.current = true
 
     // Fetch runtime settings + full user-state + private mode in parallel.
-    // We need `fetchSettings()` for the live server values, `fetchUserState()
-    // .settings.updated_at` for the cross-machine revision stamp used for
-    // version-vector reconciliation (audit F-7), and `fetchPrivateMode()`
-    // folded into the same batch (WB-38) so its hydration can reuse the same
-    // `serverWins` decision below instead of resolving on its own schedule
-    // and unconditionally overwriting localStorage.
+    // `fetchSettings()` is the live effective config, including defaults for
+    // keys nobody saved. `fetchUserState().settings` is the persisted sync
+    // document (user/settings.json): its keys, other than updated_at and
+    // machine_id, are the explicit overrides, and its updated_at is the
+    // cross-machine revision stamp (audit F-7). `fetchPrivateMode()` is in
+    // the same batch (WB-38) but private mode does NOT use this stamp —
+    // private-mode writes never advance it.
     Promise.all([
       fetchSettings().catch(() => null),
       fetchUserState().catch(() => null),
@@ -230,42 +279,68 @@ export function useSettings() {
     ]).then(([s, state, pm]) => {
       // ── Version-vector reconciliation ────────────────────────────────────
       // Compare local `cerid-settings-updated-at` against server
-      // `settings.updated_at`.  If server is strictly newer, force-replace
-      // local values (normally the per-key hydrate skips when localStorage
-      // already has a value).  If local is strictly newer, push current
-      // local toggle + scalar state back to the server.
+      // `settings.updated_at`. When the server document is strictly newer,
+      // adopt a key only if that key is actually stored in the document.
+      // A key the server holds only as a default (returned by GET /settings,
+      // absent from the document) keeps the local value. When no local
+      // value exists yet, still take the effective server value so a fresh
+      // browser matches the server. When local is strictly newer, push
+      // current local toggles back to the server.
       const serverStamp = parseServerUpdatedAt(state?.settings?.updated_at)
       const localStamp = readSettingsUpdatedAt()
       const serverWins = serverStamp > 0 && serverStamp > localStamp
       const localWins = localStamp > 0 && localStamp > serverStamp
+      const persistedSettings = persistedDocumentKeys(state?.settings)
+      // Local value already chosen: replace it only when this key was saved
+      // on the server and that document is newer. Otherwise fill an empty
+      // local slot from the effective server value (first-time hydrate).
+      const adoptSetting = (serverKey: string, localKey: string): boolean => {
+        const hasLocal = localStorage.getItem(localKey) !== null
+        if (!hasLocal) return true
+        return serverWins && persistedSettings.has(serverKey)
+      }
 
       if (s) {
-        if (s.enable_feedback_loop !== undefined) hydrateFeedback(s.enable_feedback_loop, serverWins)
+        if (s.enable_feedback_loop !== undefined) {
+          hydrateFeedback(s.enable_feedback_loop, serverWins && persistedSettings.has("enable_feedback_loop"))
+        }
         if (s.cost_sensitivity) {
           const v = s.cost_sensitivity as "low" | "medium" | "high"
           if (v === "low" || v === "medium" || v === "high") {
-            if (serverWins || !localStorage.getItem("cerid-cost-sensitivity")) {
+            if (adoptSetting("cost_sensitivity", "cerid-cost-sensitivity")) {
               setCostSensitivity(v)
               persist("cerid-cost-sensitivity", v)
             }
           }
         }
-        if (s.enable_auto_inject !== undefined) hydrateAutoInject(s.enable_auto_inject, serverWins)
+        if (s.enable_auto_inject !== undefined) {
+          hydrateAutoInject(s.enable_auto_inject, serverWins && persistedSettings.has("enable_auto_inject"))
+        }
         if (s.auto_inject_threshold !== undefined) {
-          if (serverWins || !localStorage.getItem("cerid-auto-inject-threshold")) {
+          if (adoptSetting("auto_inject_threshold", "cerid-auto-inject-threshold")) {
             setAutoInjectThresholdState(s.auto_inject_threshold)
             persist("cerid-auto-inject-threshold", String(s.auto_inject_threshold))
           }
         }
         if (s.auto_inject_max !== undefined) {
-          if (serverWins || !localStorage.getItem("cerid-auto-inject-max")) {
+          if (adoptSetting("auto_inject_max", "cerid-auto-inject-max")) {
             setAutoInjectMaxState(s.auto_inject_max)
             persist("cerid-auto-inject-max", String(s.auto_inject_max))
           }
         }
-        if (s.enable_hallucination_check !== undefined) hydrateHallucination(s.enable_hallucination_check, serverWins)
-        if (s.enable_memory_extraction !== undefined) hydrateMemory(s.enable_memory_extraction, serverWins)
-        if (s.rag_mode && (serverWins || !localStorage.getItem("cerid-rag-mode"))) {
+        if (s.enable_hallucination_check !== undefined) {
+          hydrateHallucination(s.enable_hallucination_check, serverWins && persistedSettings.has("enable_hallucination_check"))
+        }
+        if (s.enable_memory_extraction !== undefined) {
+          hydrateMemory(s.enable_memory_extraction, serverWins && persistedSettings.has("enable_memory_extraction"))
+        }
+        if (typeof s.enable_context_compression === "boolean") {
+          if (adoptSetting("enable_context_compression", CONTEXT_COMPRESSION_KEY)) {
+            setContextCompression(s.enable_context_compression)
+            persist(CONTEXT_COMPRESSION_KEY, String(s.enable_context_compression))
+          }
+        }
+        if (s.rag_mode && adoptSetting("rag_mode", "cerid-rag-mode")) {
           const rm = s.rag_mode as string
           if (rm === "smart" || rm === "always" || rm === "off") {
             setRagModeState(rm as RagMode)
@@ -274,8 +349,13 @@ export function useSettings() {
         }
         if (s.enable_model_router !== undefined) {
           const current = localStorage.getItem("cerid-routing-mode")
-          // Preserve explicit "auto" unless server is authoritatively newer.
-          if (serverWins || current !== "auto") {
+          const routerPersisted = serverWins && persistedSettings.has("enable_model_router")
+          // Preserve a local routing choice (including explicit "auto", which
+          // the boolean server flag cannot express) when the server stamp is
+          // newer but this key was never saved. Still replace a non-"auto"
+          // local choice when the server is not newer — that path predates
+          // per-key reconciliation and is how an unset stamp picks up the flag.
+          if (routerPersisted || current === null || (!serverWins && current !== "auto")) {
             const mode: RoutingMode = s.enable_model_router ? "recommend" : "manual"
             setRoutingModeState(mode)
             persist("cerid-routing-mode", mode)
@@ -283,8 +363,9 @@ export function useSettings() {
         }
 
         if (serverWins) {
-          // We replaced local state with server state — adopt the server
-          // revision stamp so the next hydrate is a clean no-op.
+          // This settings revision has been reconciled (explicit keys adopted,
+          // defaults left local). Record the stamp so the next hydrate is a
+          // no-op against the same document.
           persist(SETTINGS_UPDATED_AT_KEY, String(serverStamp))
         } else if (localWins) {
           // Push the divergent local toggle state to the server. We don't
@@ -314,25 +395,29 @@ export function useSettings() {
         }
       }
 
-      // ── UI preferences (part of the same reconciliation window) ────────
-      // The server preferences file shares the same `updated_at` semantics as
-      // settings.json — re-use `serverWins` so a stale local machine can't
-      // shadow cross-machine updates to routing_mode / expert_verification /
-      // inline_markups.
+      // ── UI preferences (their own document, not settings.json) ────────
+      // user/state.json is the persisted preferences document. A key present
+      // there was explicitly saved. Its updated_at — not settings.json's —
+      // decides whether those keys replace local values, so a settings-only
+      // PATCH that bumps settings.updated_at cannot clobber routing_mode /
+      // expert_verification / inline_markups. A missing local value is still
+      // filled from whatever the document holds.
       const p = (state?.preferences ?? {}) as Record<string, unknown>
-      if (p.routing_mode && (serverWins || !localStorage.getItem("cerid-routing-mode"))) {
+      const prefsStamp = parseServerUpdatedAt(p.updated_at)
+      const prefsNewer = prefsStamp > 0 && prefsStamp > localStamp
+      if (p.routing_mode && (prefsNewer || !localStorage.getItem("cerid-routing-mode"))) {
         const m = p.routing_mode as string
         if (m === "manual" || m === "recommend" || m === "auto") {
           setRoutingModeState(m as RoutingMode)
           persist("cerid-routing-mode", m)
         }
       }
-      if (p.expert_verification !== undefined && (serverWins || localStorage.getItem("cerid-expert-verification") === null)) {
+      if (p.expert_verification !== undefined && (prefsNewer || localStorage.getItem("cerid-expert-verification") === null)) {
         const v = Boolean(p.expert_verification)
         setExpertVerificationState(v)
         persist("cerid-expert-verification", String(v))
       }
-      if (p.inline_markups !== undefined && (serverWins || localStorage.getItem("cerid-inline-markups") === null)) {
+      if (p.inline_markups !== undefined && (prefsNewer || localStorage.getItem("cerid-inline-markups") === null)) {
         const v = Boolean(p.inline_markups)
         setInlineMarkupsState(v)
         persist("cerid-inline-markups", String(v))
@@ -357,6 +442,7 @@ export function useSettings() {
       if (pm && !privateModeLocalWriteRef.current) {
         setPrivateModeEnabled(pm.enabled)
         setPrivateModeLevel(pm.level)
+        setPrivateModeFloor(pm.operatorFloor ?? null)
         persist("cerid-private-mode", String(pm.enabled))
         persist("cerid-private-mode-level", String(pm.level))
       }
@@ -428,6 +514,20 @@ export function useSettings() {
     persist("cerid-private-mode-level", String(level))
   }, [])
 
+  // The server replies with the level it enforces. When an operator floor holds
+  // it above the requested level, show that level (the notice and gates follow
+  // it) and keep the floor to say why.
+  const adoptServerLevel = useCallback((res: { level: number; operatorFloor: number | null } | undefined | void) => {
+    if (!res || res.level < 0) return
+    setPrivateModeFloor(res.operatorFloor ?? null)
+    // No floor: the reply is the level just requested, already applied.
+    if (res.operatorFloor == null) return
+    setPrivateModeLevel(res.level)
+    setPrivateModeEnabled(res.level > 0)
+    persist("cerid-private-mode", String(res.level > 0))
+    persist("cerid-private-mode-level", String(res.level))
+  }, [])
+
   const togglePrivateMode = useCallback(() => {
     privateModeLocalWriteRef.current = true
     setPrivateModeEnabled((prev) => {
@@ -438,16 +538,16 @@ export function useSettings() {
         setPrivateModeLevel(level)
         persist("cerid-private-mode", "true")
         persist("cerid-private-mode-level", String(level))
-        enablePrivateMode(level, getTabSessionId()).catch(() => { revertPrivateMode(prev, prevLevel) })
+        enablePrivateMode(level, getTabSessionId()).then(adoptServerLevel).catch(() => { revertPrivateMode(prev, prevLevel) })
       } else {
         setPrivateModeLevel(0)
         persist("cerid-private-mode", "false")
         persist("cerid-private-mode-level", "0")
-        disablePrivateMode(false).catch(() => { revertPrivateMode(prev, prevLevel) })
+        disablePrivateMode(false).then(adoptServerLevel).catch(() => { revertPrivateMode(prev, prevLevel) })
       }
       return next
     })
-  }, [revertPrivateMode])
+  }, [revertPrivateMode, adoptServerLevel])
 
   const changePrivateModeLevel = useCallback((level: number) => {
     privateModeLocalWriteRef.current = true
@@ -458,11 +558,11 @@ export function useSettings() {
     persist("cerid-private-mode", String(level > 0))
     persist("cerid-private-mode-level", String(level))
     if (level > 0) {
-      enablePrivateMode(level, getTabSessionId()).catch(() => { revertPrivateMode(prevEnabled, prevLevel) })
+      enablePrivateMode(level, getTabSessionId()).then(adoptServerLevel).catch(() => { revertPrivateMode(prevEnabled, prevLevel) })
     } else {
-      disablePrivateMode(false).catch(() => { revertPrivateMode(prevEnabled, prevLevel) })
+      disablePrivateMode(false).then(adoptServerLevel).catch(() => { revertPrivateMode(prevEnabled, prevLevel) })
     }
-  }, [revertPrivateMode])
+  }, [revertPrivateMode, adoptServerLevel])
 
   return {
     feedbackLoop, toggleFeedbackLoop,
@@ -478,6 +578,7 @@ export function useSettings() {
     memoryExtraction, toggleMemoryExtraction,
     inlineMarkups, toggleInlineMarkups,
     expertVerification, toggleExpertVerification,
-    privateModeEnabled, privateModeLevel, togglePrivateMode, changePrivateModeLevel,
+    privateModeEnabled, privateModeLevel, privateModeFloor, togglePrivateMode, changePrivateModeLevel,
+    contextCompression,
   }
 }

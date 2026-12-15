@@ -141,7 +141,9 @@ bill is not filed as spam on a score alone.
 
 Rspamd is off until `CERID_RSPAMD_URL` is `http://rspamd:11333`. The
 scanner is the `rspamd` service in `docker-compose.yml`: it starts with
-the stack, joins the stack network, and publishes no host port. Its
+the stack and joins the stack network. The scan port 11333 is not
+published. The controller's /metrics port is published on host loopback
+only (`127.0.0.1`, `CERID_PORT_RSPAMD_CONTROLLER`, default 11334). Its
 `local.d` lives in `stacks/rspamd/`. Cerid posts a reconstructed message
 to `/checkv2`. The request disables RBL, SURBL, fuzzy, and
 authentication groups, so the scan does not leave the machine. The
@@ -283,12 +285,11 @@ correspondence excerpt when those exist.
   `PROVIDER_STAGE_<NAME>` override pins another provider. The frontier
   classification stage and the draft stage are the cloud calls, and
   neither runs under the local-only profile.
-- A local model call that fails on an inbox stage is that stage's
-  outcome: the thread is held for review. Other stages re-send the
-  payload to OpenRouter when the local backend fails; the inbox stages
-  do not unless `CERID_INBOX_CLOUD_FALLBACK=true`, and
+- A local model call that fails on an inbox stage falls back to
+  OpenRouter like every other stage, with the key-PII and secret spans
+  in the mail masked (the masked cloud fallback).
   `ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false` (which the local-only profile
-  sets) wins over that flag. The profile that decides the ladder is the
+  sets) still keeps it local. The profile that decides the ladder is the
   one in force: a cloud profile without `OPENROUTER_API_KEY`, or under
   Private Mode, has degraded to local-only.
 - Each model call sees one thread excerpt. No bulk mailbox is sent in a

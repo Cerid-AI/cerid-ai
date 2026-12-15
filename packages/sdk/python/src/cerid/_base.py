@@ -5,14 +5,35 @@
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from cerid.__version__ import SDK_PROTOCOL_VERSION
 from cerid.errors import ProtocolVersionError
 
 DEFAULT_TIMEOUT = 30.0
 SDK_PREFIX = "/sdk/v1"
+_LOCAL_HOSTS = frozenset({"localhost", "host.docker.internal"})
+
+
+def _is_local_service_url(url: str) -> bool:
+    """A destination on this machine. A dotted host that is not loopback is not.
+
+    ``X-Anneal-Run`` stays off a third-party host. Single-label names are
+    compose services and docker DNS aliases, which are this machine.
+    """
+    host = urlsplit(url).hostname if url else None
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    if host in _LOCAL_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return "." not in host
 
 
 class _BaseClient:
@@ -24,11 +45,36 @@ class _BaseClient:
         client_id: str,
         api_key: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
+        run_id: Optional[str] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.client_id = client_id
         self.api_key = api_key
         self.timeout = timeout
+        self.run_id = run_id
+
+    def _tracing_headers(self, destination: str) -> Dict[str, str]:
+        """A fresh request id, and the run id only for a local destination."""
+        headers = {"X-Request-ID": str(uuid.uuid4())}
+        if self.run_id and _is_local_service_url(destination):
+            headers["X-Anneal-Run"] = self.run_id
+        return headers
+
+    def _stamp_request(self, request: Any) -> None:
+        """httpx request hook. Replaces the id frozen into the client defaults.
+
+        A request that leaves this machine drops ``X-Anneal-Run`` even when the
+        client's own base URL is local and the default headers carry it.
+        """
+        tracing = self._tracing_headers(str(request.url))
+        request.headers["X-Request-ID"] = tracing["X-Request-ID"]
+        if "X-Anneal-Run" in tracing:
+            request.headers["X-Anneal-Run"] = tracing["X-Anneal-Run"]
+        else:
+            request.headers.pop("X-Anneal-Run", None)
+
+    async def _stamp_request_async(self, request: Any) -> None:
+        self._stamp_request(request)
 
     def _build_headers(self) -> Dict[str, str]:
         # Do not default Content-Type: application/json. json= posts let httpx
@@ -39,6 +85,7 @@ class _BaseClient:
         }
         if self.api_key:
             headers["X-API-Key"] = self.api_key
+        headers.update(self._tracing_headers(self.base_url))
         return headers
 
     def _url(self, path: str) -> str:

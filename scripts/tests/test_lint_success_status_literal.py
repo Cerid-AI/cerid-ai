@@ -219,3 +219,103 @@ class TestAllowlistShrinkOnly:
         monkeypatch.setattr(lint, "ALLOWLIST_PATH", allow_file)
         allow = lint._load_allowlist()
         assert allow == {"src/mcp/app/x.py:10": "AF-999 — example reason"}
+
+
+_COUNTER_FN = (
+    "async def _run_thing() -> None:\n"
+    "    failed = 0\n"
+    "    for item in items:\n"
+    "        try:\n"
+    "            do(item)\n"
+    "        except Exception:\n"
+    "            failed += 1\n"
+    "    {call}\n"
+)
+_CALL = "_log_execution('thing', 'success', 1.0, f'{failed} failed')"
+
+
+class TestAnchoredKeys:
+    def test_key_is_path_function_anchor(self) -> None:
+        v = _check(_COUNTER_FN.format(call=_CALL))
+        assert v[0].key() == f"app/fake.py:_run_thing:{_CALL}"
+
+    def test_multiline_call_anchor_is_the_whole_call(self) -> None:
+        call = (
+            "_log_execution(\n"
+            "        'thing',\n"
+            "        'success',\n"
+            "        1.0,\n"
+            "        f'{failed} failed',\n"
+            "    )"
+        )
+        v = _check(_COUNTER_FN.format(call=call))
+        assert len(v) == 1
+        assert v[0].anchor == (
+            "_log_execution( 'thing', 'success', 1.0, f'{failed} failed', )"
+        )
+
+    def test_second_identical_anchor_gets_numeric_suffix(self) -> None:
+        src = _COUNTER_FN.format(call=_CALL) + f"    {_CALL}\n    {_CALL}\n"
+        keys = [x.key() for x in _check(src)]
+        base = f"app/fake.py:_run_thing:{_CALL}"
+        assert keys == [base, f"{base}#2", f"{base}#3"]
+
+    def test_hash_inside_source_line_round_trips(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        call = "_log_execution('thing', 'success', 1.0, f'#{failed} failed')"
+        v = _check(_COUNTER_FN.format(call=call))
+        assert "#{failed}" in v[0].key()
+        allow_file = tmp_path / "allow.txt"
+        allow_file.write_text(f"{v[0].key()}  # AF-1 — why # here\n", encoding="utf-8")
+        monkeypatch.setattr(lint, "ALLOWLIST_PATH", allow_file)
+        assert lint._load_allowlist() == {v[0].key(): "AF-1 — why # here"}
+
+
+class TestAllowlistGate:
+    """--check against a throwaway repo root: allowlisted sites survive edits
+    above them, new hits fail, entries matching nothing are stale."""
+
+    def _repo(self, tmp_path: Path, monkeypatch, body: str) -> Path:
+        mod = tmp_path / "src" / "mcp" / "app" / "sched.py"
+        mod.parent.mkdir(parents=True)
+        mod.write_text(body, encoding="utf-8")
+        monkeypatch.setattr(lint, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(lint, "SCAN_ROOT", tmp_path / "src" / "mcp")
+        monkeypatch.setattr(lint, "ALLOWLIST_PATH", tmp_path / "allow.txt")
+        return mod
+
+    def _seed(self) -> str:
+        return _COUNTER_FN.format(call=_CALL)
+
+    def test_inserting_lines_above_site_still_passes(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = self._repo(tmp_path, monkeypatch, self._seed())
+        assert lint.main(["--update"]) == 0
+        assert lint.main(["--check"]) == 0
+        mod.write_text("import os\n\n\nX = 1\n" + self._seed(), encoding="utf-8")
+        assert lint.main(["--check"]) == 0
+
+    def test_new_unlisted_violation_fails(self, tmp_path: Path, monkeypatch) -> None:
+        mod = self._repo(tmp_path, monkeypatch, self._seed())
+        assert lint.main(["--update"]) == 0
+        extra = self._seed().replace("_run_thing", "_run_other")
+        mod.write_text(self._seed() + "\n" + extra, encoding="utf-8")
+        assert lint.main(["--check"]) == 1
+
+    def test_entry_matching_nothing_is_stale(self, tmp_path: Path, monkeypatch) -> None:
+        mod = self._repo(tmp_path, monkeypatch, self._seed())
+        assert lint.main(["--update"]) == 0
+        mod.write_text("async def _run_thing() -> None:\n    return None\n", encoding="utf-8")
+        assert lint.main(["--check"]) == 1
+
+    def test_update_preserves_reason_for_live_key(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        self._repo(tmp_path, monkeypatch, self._seed())
+        lint.main(["--update"])
+        key = next(iter(lint._load_allowlist()))
+        (tmp_path / "allow.txt").write_text(f"{key}  # AF-7 — kept\n", encoding="utf-8")
+        lint.main(["--update"])
+        assert lint._load_allowlist() == {key: "AF-7 — kept"}

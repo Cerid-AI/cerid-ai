@@ -20,30 +20,43 @@ Coverage:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from .conftest import record_preservation_skip
+from . import meeting_audio
+from .conftest import require_preservation_ready
 
 # All tests in this module need the meeting_capture plugin. Skip the
 # whole module when the plugin's deps aren't importable.
 pytest.importorskip("plugins.meeting_capture")
 
 
-@pytest.fixture
-def fixture_dir(request: pytest.FixtureRequest) -> Path:
-    """Returns the dir holding fixture audio. Empty until the
-    fixtures land in a follow-up commit; tests skip when missing.
+@pytest.fixture(scope="session")
+def fixture_dir(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Directory holding the meeting audio.
+
+    ``CERID_MEETING_FIXTURE_DIR`` wins when it names an existing directory.
+    Otherwise the clips are synthesized with macOS ``say``/``afconvert`` into
+    a session temp dir. Without those tools the feature gate decides between
+    a failure and a recorded skip.
     """
-    p = Path(__file__).parent / "fixtures" / "meeting_capture"
-    if not p.exists():
-        record_preservation_skip(
+    override = os.getenv("CERID_MEETING_FIXTURE_DIR")
+    if override and Path(override).is_dir():
+        return Path(override)
+    if not meeting_audio.tools_available():
+        require_preservation_ready(
             request,
+            "meeting_diarization",
             "meeting-capture-fixture-dir",
-            "meeting_capture fixtures not present",
+            "say/afconvert unavailable to synthesize meeting audio",
         )
-    return p
+    out_dir = tmp_path_factory.mktemp("meeting_capture")
+    meeting_audio.synthesize_meeting_audio(out_dir)
+    return out_dir
 
 
 @pytest.mark.preservation
@@ -51,8 +64,11 @@ def test_single_speaker_short(request: pytest.FixtureRequest, fixture_dir: Path)
     """30s single-speaker recording should land a non-empty transcript."""
     clip = fixture_dir / "single_speaker_30s.wav"
     if not clip.exists():
-        record_preservation_skip(
-            request, "meeting-capture-single-speaker", f"fixture missing: {clip}"
+        require_preservation_ready(
+            request,
+            "meeting_diarization",
+            "meeting-capture-single-speaker",
+            f"fixture missing: {clip}",
         )
 
     from plugins.meeting_capture import decode, transcribe
@@ -72,8 +88,11 @@ def test_multi_speaker_calendar_stitch(request: pytest.FixtureRequest, fixture_d
     """
     clip = fixture_dir / "multi_speaker_short.wav"
     if not clip.exists():
-        record_preservation_skip(
-            request, "meeting-capture-multi-speaker", f"fixture missing: {clip}"
+        require_preservation_ready(
+            request,
+            "meeting_diarization",
+            "meeting-capture-multi-speaker",
+            f"fixture missing: {clip}",
         )
 
     from plugins.meeting_capture import calendar_stitch, decode, diarize, merge, transcribe

@@ -198,6 +198,14 @@ async def log_contradiction(finding: ContradictionFinding) -> str:
     return result
 
 
+def _locked() -> list[str]:
+    """Domains the request's caller may not read (key_pii without its
+    grant). Every read below applies them, whichever route serves it."""
+    from utils.domain_privacy import locked_read_domains
+
+    return sorted(locked_read_domains())
+
+
 async def list_recent(
     *,
     entity_slug: str | None = None,
@@ -229,6 +237,7 @@ async def list_recent(
             entity_slug=entity_slug,
             since=since,
             limit=limit,
+            locked=_locked(),
         )
         return [_build_finding_from_row(r) for r in rows]
     except Exception as exc:
@@ -250,6 +259,7 @@ async def count_recent(
             driver,
             entity_slug=entity_slug,
             since=since,
+            locked=_locked(),
         )
     except Exception as exc:
         log_swallowed_error("contradiction_log", exc, context={"entity_slug": entity_slug})
@@ -265,7 +275,7 @@ async def get_by_id(finding_id: str) -> ContradictionFinding | None:
 
     driver = get_neo4j()
     try:
-        row = _neo4j_adapter.get_contradiction(driver, finding_id)
+        row = _neo4j_adapter.get_contradiction(driver, finding_id, locked=_locked())
         if row is None:
             return None
         return _build_finding_from_row(row)

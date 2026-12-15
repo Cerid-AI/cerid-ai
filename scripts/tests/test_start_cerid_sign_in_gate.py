@@ -118,7 +118,10 @@ def test_a_loopback_install_without_a_password_starts_and_says_so(tmp_path, host
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "WARNING" in proc.stdout
     assert "CERID_PORTAL_PASSWORD" in proc.stdout
-    assert "any process on this machine" in proc.stdout
+    assert "401" in proc.stdout
+    assert "X-API-Key" in proc.stdout
+    assert "localhost" in proc.stdout
+    assert "any process on this machine" not in proc.stdout
 
 
 def test_a_loopback_install_with_a_password_has_nothing_to_warn_about(tmp_path):

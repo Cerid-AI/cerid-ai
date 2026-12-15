@@ -244,15 +244,20 @@ class TestCalendarRelevance:
             "next appointment",
             "team meeting tomorrow",
             "send the agenda",
+            "schedule a deploy",
+            "the event was cancelled",
+            "any availability today",
+            "what's on tomorrow",
+            "plans for next week",
         ):
             assert ds.is_relevant(query, []) is True, query
 
-    def test_schedule_and_event_are_not_enough(self):
+    def test_an_ordinary_question_is_not_a_calendar_query(self):
         ds = GoogleCalendarDataSource()
         for query in (
-            "schedule a deploy",
-            "the event was cancelled",
             "what is the capital of France",
+            "Who wrote Moby Dick?",
+            "What is the boiling point of ethanol?",
             "",
         ):
             assert ds.is_relevant(query, ["calendar"]) is False, query

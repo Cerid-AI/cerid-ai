@@ -45,9 +45,10 @@ profile knobs) — this note only maps design section → implementation.
   they replace.
 
 §4.3 and §5.3 are marked superseded inline where the numbers they show are
-now measured rather than estimated. The rest of this document (provider
-decision tree, sidecar, degraded-mode messaging, implementation phases) is
-still the design record and has not been re-verified against current code.
+now measured rather than estimated. §2 matches `scripts/cerid-sidecar.py`,
+`scripts/install-sidecar.sh`, and the sidecar block in `scripts/start-cerid.sh`.
+The provider decision tree (§1), the degraded-mode panel in §3, and the
+phase tables other than the Phase 2 sidecar rows are still the design record.
 
 ---
 
@@ -86,9 +87,9 @@ Each platform follows a strict priority order. The system tries Option 1 first; 
 
 | Priority | Provider | Backend | Expected Perf | Detection |
 |----------|----------|---------|---------------|-----------|
-| **Option 1** | MLX server (`stacks/mlx-inference`, installed by its `install.sh`) | Metal GPU via MLX; Ollama `/api/*` and OpenAI `/v1/*` | — (not benchmarked here) | `curl -s http://127.0.0.1:11434/api/version` returns `cerid-mlx-<revision>` |
+| **Option 1** | MLX server (`stacks/mlx-inference`, installed by its `install.sh`) | Metal GPU via MLX; Ollama `/api/*` and OpenAI `/v1/*` | — (not benchmarked here) | `curl -s http://127.0.0.1:11434/api/version` serves version (`cerid-mlx-<revision>`) and source_sha (the git sha the running copy was installed from, null when unknown) |
 | **Option 1 (alt)** | Ollama | Metal GPU via `/api/embed` | ~3ms/batch-10 (768-dim) | `curl -s http://{OLLAMA_URL}/api/tags` returns 200 |
-| **Option 2** | FastEmbed sidecar | `onnxruntime-silicon` (CoreML/Metal) | ~5ms/batch-10 | Sidecar health check at `http://localhost:8889/health` |
+| **Option 2** | FastEmbed sidecar | `onnxruntime` (CoreML if listed; not the `onnxruntime-silicon` package) | ~5ms/batch-10 | Sidecar health check at `http://localhost:8889/health` |
 | **Option 3** | ONNX in-process (host) | `CoreMLExecutionProvider` | ~5ms/batch-10 | `ort.get_available_providers()` includes `CoreMLExecutionProvider` |
 | **Option 4** | ONNX Docker CPU | `CPUExecutionProvider` | ~15-25ms/batch-10 | Always available (current default) |
 
@@ -109,7 +110,7 @@ Each platform follows a strict priority order. The system tries Option 1 first; 
 |----------|----------|---------|---------------|-----------|
 | **Option 1** | Quenchforge | Metal GPU on AMD discrete (patched llama.cpp) | ~38ms/batch-10 embed; the ~118ms/8-doc rerank figure is a target — measure it on your own box | See **Quenchforge readiness** below. A 200 from `/health` is NOT sufficient: the gateway answers it whenever the process is up, including with no embed or rerank slot serving |
 | **Option 2** | Ollama | CPU (stock Ollama doesn't reach AMD discrete on Intel Mac per [ollama/ollama#1016](https://github.com/ollama/ollama/issues/1016)) | ~20ms/batch-10 | Health check |
-| **Option 3** | FastEmbed sidecar | `onnxruntime` (CPU, AVX2) | ~12ms/batch-10 | Sidecar health |
+| **Option 3** | FastEmbed sidecar | `onnxruntime` (`CPUExecutionProvider` only) | ~12ms/batch-10 | Sidecar health |
 | **Option 4** | ONNX in-process | `CPUExecutionProvider` | ~15ms/batch-10 | Always available |
 | **Option 5** | ONNX Docker CPU | `CPUExecutionProvider` | ~20-30ms/batch-10 | Always available |
 
@@ -156,7 +157,23 @@ curl -s -H "X-API-Key: $CERID_API_KEY" http://localhost:8888/health \
   fallen back. Transports are fine, so the HTTP code stays 200 — the status
   field and the lane list are the signal, not the response code.
 * `inference_routing.<lane>.serving` names what actually answered last and
-  `fallback_count` how often; `degraded_detail` carries the upstream error.
+  `fallback_count` how often; `degraded_detail` carries the upstream error
+  while the lane is degraded. Once a later success clears `degraded`, the
+  detail is hidden, so every lane that has ever fallen back also reports
+  `last_fallback_target`, `last_fallback_reason` and `last_fallback_at`
+  (ISO-8601 UTC). These persist after recovery until the process restarts, so
+  a non-zero `fallback_count` on a healthy lane can always be traced to what
+  served instead, why, and when. The reason is `ExceptionType: message`, so
+  an httpx timeout (whose message is empty) is still named.
+* Boot warm-up (`core.utils.embeddings.warm_primary_embedder`, from the
+  lifespan, before the vector-space probe) gives a cold embed server one
+  90s read and a few fast retries for a refused connection or a 503. Those
+  attempts are not fallbacks — ONNX has not served them, and the host
+  server is still loading the model on the socket it already accepted.
+  The embed after that wait is the one `/health` counts. A server that
+  answers inside the wait leaves `fallback_count` at 0. A server that
+  never answers still records the ONNX fallback. A later user request
+  does not get this wait: its first failure is still a fallback.
 * `pipeline_providers` reports the serving provider per stage;
   `pipeline_providers_configured` is the intent. When they disagree, the
   first one is the truth.
@@ -182,7 +199,7 @@ reports them with `role: "fallback"`.
 | Priority | Provider | Backend | Expected Perf | Detection |
 |----------|----------|---------|---------------|-----------|
 | **Option 1** | Ollama | ROCm | ~4ms/batch-10 | Health check + `rocm-smi` exits 0 |
-| **Option 2** | FastEmbed sidecar | `onnxruntime` + MIGraphX EP | ~6ms/batch-10 | Sidecar health |
+| **Option 2** | FastEmbed sidecar | `onnxruntime-rocm` (ROCm if listed; not MIGraphX) | ~6ms/batch-10 | Sidecar health |
 | **Option 3** | ONNX in-process | `MIGraphXExecutionProvider` | ~6ms/batch-10 | Provider available check |
 | **Option 4** | ONNX Docker CPU | `CPUExecutionProvider` | ~15-25ms/batch-10 | Always available |
 
@@ -200,7 +217,7 @@ reports them with `role: "fallback"`.
 | Priority | Provider | Backend | Expected Perf | Detection |
 |----------|----------|---------|---------------|-----------|
 | **Option 1** | Ollama | CUDA via WSL2 GPU passthrough | ~3ms/batch-10 | Health check + `nvidia-smi` in WSL |
-| **Option 2** | FastEmbed sidecar | `onnxruntime-gpu` or `onnxruntime-directml` | ~4ms/batch-10 | Sidecar health |
+| **Option 2** | FastEmbed sidecar | `onnxruntime-gpu` when `nvidia-smi` is on PATH (WSL is Linux to the installer). No DirectML | ~4ms/batch-10 | Sidecar health |
 | **Option 3** | ONNX in-process | `DmlExecutionProvider` | ~5ms/batch-10 | Provider available check |
 | **Option 4** | ONNX Docker CPU | `CPUExecutionProvider` | ~20-30ms/batch-10 | Always available |
 
@@ -285,129 +302,105 @@ def _best_onnx_provider(platform: Platform) -> str:
 
 ## 2. FastEmbed Sidecar (Option 3)
 
-A lightweight host-side microservice that runs ONNX embedding and reranking inference with GPU acceleration, independent of Docker. Started automatically by `start-cerid.sh` when detected.
+`scripts/cerid-sidecar.py` is a host-side FastAPI process. It runs ONNX embedding, cross-encoder reranking, and SPLADE sparse encoding outside Docker. It does not import FastEmbed. Nothing in `pyproject.toml` installs a `cerid-sidecar` console script, and the process accepts no command-line flags (`--daemon` and `--port` are not defined). The listen port is `CERID_SIDECAR_PORT` (default `8889`).
+
+`scripts/start-cerid.sh` starts that process in the background when `python3` can import `onnxruntime` and `fastapi` and `GET` of the sidecar `/health` URL does not already succeed. If the health check succeeds, the script leaves the running process alone. The full condition is in §2.4.
 
 ### 2.1 What It Is
 
-- A single-file FastAPI server (~150 lines) wrapping FastEmbed + cross-encoder ONNX
-- Runs on the host (not in Docker) to access GPU hardware directly
-- Exposes two endpoints: `POST /embed` and `POST /rerank`
-- Listens on port `8889` (configurable via `CERID_SIDECAR_PORT`)
-- Model files cached in `~/.cache/cerid-models/`
+- One Python file. Under `__main__` it calls `uvicorn.run(app, host="0.0.0.0", port=PORT)` with `PORT = int(os.getenv("CERID_SIDECAR_PORT", "8889"))`.
+- ONNX sessions are `onnxruntime.InferenceSession` plus `tokenizers.Tokenizer`. Weights come from `huggingface_hub.hf_hub_download` (the Hugging Face hub cache). The script has no `~/.cache/cerid-models/` path.
+- Endpoints: `POST /embed`, `POST /rerank`, `POST /encode/sparse`, `GET /health`.
+- `_detect_providers()` appends `CoreMLExecutionProvider` on macOS arm64 when onnxruntime lists it, and on Linux appends `CUDAExecutionProvider` and `ROCMExecutionProvider` when onnxruntime lists them. Every platform then appends `CPUExecutionProvider`. It does not select MIGraphX, TensorRT, or DirectML.
 
-### 2.2 Per-Platform Installation
+### 2.2 Installation
 
-#### macOS ARM (Apple Silicon)
-
-```bash
-# Install onnxruntime with CoreML/Metal support
-pip install fastembed onnxruntime-silicon
-
-# The sidecar auto-detects CoreMLExecutionProvider
-# Metal acceleration via ANE (Apple Neural Engine)
-```
-
-**ONNX providers used:** `["CoreMLExecutionProvider", "CPUExecutionProvider"]`
-
-**Expected performance:**
-| Operation | Docker CPU | Sidecar (CoreML) | Speedup |
-|-----------|-----------|-------------------|---------|
-| Embed batch-10 (768-dim) | ~15ms | ~3-5ms | 3-5x |
-| Rerank 15 candidates | ~50ms | ~10-15ms | 3-5x |
-
-#### macOS Intel
+From the repo root:
 
 ```bash
-# Standard ONNX runtime (no GPU acceleration on Intel Mac)
-pip install fastembed onnxruntime
+bash scripts/install-sidecar.sh
+python3 scripts/cerid-sidecar.py
 ```
 
-**ONNX providers used:** `["CPUExecutionProvider"]`
-
-**Expected performance:** ~1.5-2x over Docker CPU (native vs emulated, better thread scheduling).
-
-#### Linux NVIDIA
+A different port is the environment variable, not a flag:
 
 ```bash
-# CUDA-accelerated ONNX runtime
-pip install fastembed onnxruntime-gpu
-
-# Requires: CUDA 11.8+ or 12.x, cuDNN 8.x+
-# Verify: python -c "import onnxruntime; print(onnxruntime.get_available_providers())"
+CERID_SIDECAR_PORT=8890 python3 scripts/cerid-sidecar.py
 ```
 
-**ONNX providers used:** `["CUDAExecutionProvider", "CPUExecutionProvider"]`
+`scripts/install-sidecar.sh` pip-installs `fastapi`, `uvicorn`, `httpx`, `huggingface-hub`, `tokenizers`, `onnxruntime`, and `numpy`. On Linux, `nvidia-smi` on `PATH` selects `onnxruntime-gpu`. Otherwise `rocm-smi` on `PATH` selects `onnxruntime-rocm`. macOS (arm64 and Intel) and every other OS keep `onnxruntime`. The script does not install `fastembed`, `onnxruntime-silicon`, `onnxruntime-directml`, or a package named `cerid-inference`. When it finishes it prints `python <repo>/scripts/cerid-sidecar.py`.
 
-**Expected performance:**
-| Operation | Docker CPU | Sidecar (CUDA) | Speedup |
-|-----------|-----------|----------------|---------|
-| Embed batch-10 (768-dim) | ~15ms | ~2-3ms | 5-8x |
-| Rerank 15 candidates | ~50ms | ~5-8ms | 6-10x |
+Provider selection is `_detect_providers()` in §2.1, not a per-OS package name. macOS Intel, Windows, and any host whose onnxruntime build lacks CoreML, CUDA, or ROCm get `CPUExecutionProvider` only.
 
-#### Linux AMD (ROCm)
+The 2026-04 design estimated these speedups against Docker CPU. They are not re-measured against the current process:
 
-```bash
-# ROCm-accelerated ONNX runtime
-pip install fastembed onnxruntime
-# Install MIGraphX EP separately:
-# See https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html
-
-# Requires: ROCm 5.x+, MIGraphX
-```
-
-**ONNX providers used:** `["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"]`
-
-**Expected performance:** ~4-8x over Docker CPU (varies by GPU model).
-
-#### Windows (DirectML)
-
-```bash
-# DirectML works across NVIDIA, AMD, and Intel GPUs on Windows
-pip install fastembed onnxruntime-directml
-```
-
-**ONNX providers used:** `["DmlExecutionProvider", "CPUExecutionProvider"]`
-
-**Expected performance:** ~3-6x over Docker CPU.
+| Host in that design | Embed batch-10 | Rerank 15 candidates |
+|---------------------|----------------|----------------------|
+| macOS arm64 (CoreML) | ~15ms → ~3-5ms | ~50ms → ~10-15ms |
+| macOS Intel | ~1.5-2× | ~1.5-2× |
+| Linux NVIDIA (CUDA) | ~15ms → ~2-3ms | ~50ms → ~5-8ms |
+| Linux AMD | ~4-8× | ~4-8× |
+| Windows | ~3-6× | ~3-6× |
 
 ### 2.3 Sidecar API Contract
 
+Shapes below are the Pydantic models and the `/health` dict in `scripts/cerid-sidecar.py`.
+
 ```
 POST /embed
-  Request:  { "texts": ["str", ...], "model": "optional-override" }
-  Response: { "embeddings": [[float, ...], ...], "dimensions": 768, "latency_ms": 3.2 }
-
-POST /rerank
-  Request:  { "query": "str", "documents": ["str", ...], "top_k": 15 }
-  Response: { "scores": [float, ...], "latency_ms": 8.1 }
-
-GET /health
-  Response: { "status": "ok", "provider": "CoreMLExecutionProvider", "gpu": true,
-              "models": {"embed": "snowflake-arctic-embed-m-v1.5", "rerank": "ms-marco-MiniLM-L-6-v2"} }
+  Request:  { "texts": ["str", ...], "is_query": false }
+  Response: { "embeddings": [[float, ...], ...], "latency_ms": 0.0 }
 ```
+
+`is_query: true` prefixes each text with `Represent this sentence for searching relevant passages: `. There is no `model` field. The response has no `dimensions` field.
+
+```
+POST /rerank
+  Request:  { "query": "str", "documents": ["str", ...] }
+  Response: { "scores": [float, ...], "latency_ms": 0.0 }
+```
+
+There is no `top_k`. Scores are the sigmoid of the cross-encoder logits, one per document, in request order.
+
+```
+POST /encode/sparse
+  Request:  { "texts": ["str", ...], "is_query": false }
+  Response: { "vectors": [{ "<token_id>": 0.0 }], "latency_ms": 0.0, "branch": "full_model" }
+```
+
+`is_query` is accepted and ignored. `branch` is `full_model` or `bolted_head`. Token ids are JSON strings.
+
+```
+GET /health
+  Response: {
+    "status": "healthy",
+    "embedding_model": "Snowflake/snowflake-arctic-embed-m-v1.5",
+    "rerank_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "sparse_model": "Qdrant/Splade_PP_en_v1",
+    "sparse_loaded": false,
+    "sparse_branch": null,
+    "providers": ["CPUExecutionProvider"],
+    "platform": "<system> <machine>"
+  }
+```
+
+The three model ids are `SIDECAR_EMBEDDING_MODEL`, `SIDECAR_RERANK_MODEL`, and `SIDECAR_SPARSE_MODEL`, with the defaults shown. `providers` is the list from `_detect_providers()`. `platform` is `platform.system()` plus `platform.machine()`. There is no `provider`, `gpu`, or `models` key. `scripts/start-cerid.sh` reads the `platform` field.
 
 ### 2.4 Startup Integration
 
-> **As built:** there is no `cerid-sidecar` command and nothing starts the
-> sidecar for you. It is `python scripts/cerid-sidecar.py`, installed with
-> `scripts/install-sidecar.sh` and run by the operator. `start-cerid.sh`
-> probes for it and offers to install it; the snippet below is the design.
+`scripts/start-cerid.sh` does launch the sidecar. The block is the comment `[0/4] Inference Sidecar`. It sets `SIDECAR_PORT` from `CERID_SIDECAR_PORT` (default `8889`) and `SIDECAR_URL` from `CERID_SIDECAR_URL` (default `http://localhost:$SIDECAR_PORT`). It does not look up a `cerid-sidecar` binary.
 
-`scripts/start-cerid.sh` gains a new phase `[0/4] Inference Sidecar`:
+1. If `curl -sf "$SIDECAR_URL/health"` succeeds, the script prints that the sidecar is already running (including the `"platform"` field) and does not start another process.
+2. Else if `python3 -c "import onnxruntime; import fastapi"` succeeds, it starts the process and waits two seconds, then curls `/health` again:
 
 ```bash
-# Phase [0/4]: Check for sidecar
-if curl -sf http://localhost:${CERID_SIDECAR_PORT:-8889}/health > /dev/null 2>&1; then
-    echo "[0/4] Inference sidecar already running ($(curl -s http://localhost:8889/health | jq -r .provider))"
-elif command -v cerid-sidecar &> /dev/null; then
-    echo "[0/4] Starting inference sidecar..."
-    cerid-sidecar --port ${CERID_SIDECAR_PORT:-8889} --daemon
-    sleep 2
-    curl -sf http://localhost:8889/health > /dev/null || echo "[0/4] WARNING: Sidecar failed to start"
-else
-    echo "[0/4] No inference sidecar found (pip install cerid-inference for GPU acceleration)"
-fi
+CERID_SIDECAR_PORT="$SIDECAR_PORT" nohup python3 "$CERID_ROOT/scripts/cerid-sidecar.py" \
+    > "$CERID_ROOT/logs/sidecar.log" 2>&1 &
 ```
+
+3. Else the imports failed. The script offers an install only when Ollama is not reachable at `http://localhost:11434/api/tags` or `http://host.docker.internal:11434/api/tags`, and `--force` was not passed. An interactive shell asks `Install embedding sidecar for faster ingestion? [Y/n]`. The script lowercases the answer and installs unless that string is exactly `n`. An empty answer is replaced with `n` first, so Enter skips. The word `no` is not `n`, so that reply installs. A non-interactive shell leaves the answer empty (skip) unless `CERID_INSTALL_SIDECAR=1`, which sets the answer to `y`. The install path runs `bash "$CERID_ROOT/scripts/install-sidecar.sh"`, `mkdir -p "$CERID_ROOT/logs"`, and the same `nohup python3 .../cerid-sidecar.py` launch. The skip path prints `Install later: bash scripts/install-sidecar.sh` and does not start the process. If Ollama is reachable, or `--force` is set, the script does not start the sidecar either. It prints `Install with: bash scripts/install-sidecar.sh`.
+
+`scripts/start-cerid.sh` sources `scripts/lib/healthcheck.sh` and `scripts/detect-gpu.sh`. Neither file launches `cerid-sidecar.py`.
 
 ---
 
@@ -419,7 +412,7 @@ When neither Ollama, FastEmbed sidecar, nor host-side GPU ONNX is available, the
 
 #### Setup Wizard (Step 4 — Ollama Configuration)
 
-When degraded mode is detected during wizard, display:
+The box below is the 2026-04 design mock. `src/web` has no screen that shows it. Option B uses the commands that exist: `bash scripts/install-sidecar.sh`, then `python3 scripts/cerid-sidecar.py`.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -435,8 +428,8 @@ When degraded mode is detected during wizard, display:
 │    ollama pull snowflake-arctic-embed:xs                     │
 │                                                             │
 │  Option B: Install the Cerid inference sidecar              │
-│    pip install cerid-inference                               │
-│    cerid-sidecar --daemon                                   │
+│    bash scripts/install-sidecar.sh                          │
+│    python3 scripts/cerid-sidecar.py                         │
 │                                                             │
 │  After installing either, restart Cerid to auto-detect.     │
 │                                                             │
@@ -736,9 +729,10 @@ When the system detects a provider change, it communicates via:
 
 ## 6. Implementation Phases
 
-> Historical plan, kept for the reasoning. Its file paths predate the
-> `core/` split and its line numbers are long gone — §4.1 and Appendix B
-> are the maps of the current tree.
+> Historical plan, kept for the reasoning. Phases other than Phase 2 use
+> file paths from before the `core/` split, and their line numbers are long
+> gone — §4.1 and Appendix B are the maps of the current tree. Phase 2 lists
+> the sidecar files that shipped.
 
 ### Phase 1: Infrastructure — InferenceConfig + Detection (Week 1)
 
@@ -790,56 +784,26 @@ INFERENCE_RECHECK_INTERVAL = int(os.getenv("INFERENCE_RECHECK_INTERVAL", "300"))
 
 ### Phase 2: Sidecar Service + Startup Integration (Week 2)
 
-**New files:**
+What shipped. The week-2 plan's `cerid-sidecar` command and a sidecar branch in `utils/reranker.py` are not in the tree.
 
-| File | Purpose |
-|------|---------|
-| `scripts/cerid-sidecar.py` | Standalone FastAPI sidecar server (~150 lines), installable via `pip install cerid-inference` |
-| `scripts/install-sidecar.sh` | Platform-detecting installer (detects OS + GPU → installs correct onnxruntime variant) |
+| File | What the code does |
+|------|--------------------|
+| `scripts/cerid-sidecar.py` | Host FastAPI server. Run with `python3 scripts/cerid-sidecar.py`. No console script and no flags. See §2. |
+| `scripts/install-sidecar.sh` | Pip-installs the deps in §2.2. Prints `python <repo>/scripts/cerid-sidecar.py`. |
+| `scripts/start-cerid.sh` | Background-starts `python3 scripts/cerid-sidecar.py` when `onnxruntime` and `fastapi` import and `/health` is down. See §2.4. |
+| `src/mcp/core/utils/embeddings.py` | `OnnxEmbeddingFunction._maybe_embed_via_sidecar` calls `utils.inference_sidecar_client.sidecar_embed` when `get_inference_config().provider == "fastembed-sidecar"` and `sidecar_available`. Local ONNX runs when that method returns `None`. |
+| `src/mcp/core/agents/query_agent.py` | `_rerank_cross_encoder` calls `_maybe_rerank_via_sidecar`, which calls `sidecar_rerank`. `core/retrieval/reranker.py` is the in-process ONNX fallback and does not call the sidecar. |
+| `src/mcp/core/retrieval/sparse.py` | `encode_batch` calls `_try_sidecar_encode_batch`, which calls `sidecar_encode_sparse`. |
+| `.env.example` | `CERID_SIDECAR_PORT=8889` |
 
-**Modified files:**
-
-| File | Change |
-|------|--------|
-| `scripts/start-cerid.sh` | Add phase `[0/4] Inference Sidecar` before infrastructure startup |
-| `utils/embeddings.py` | Add sidecar HTTP path: if `inference_config.provider == "fastembed-sidecar"`, call sidecar `/embed` instead of local ONNX |
-| `utils/reranker.py` | Add sidecar HTTP path: if `inference_config.provider == "fastembed-sidecar"`, call sidecar `/rerank` instead of local ONNX |
-| `.env.example` | Add `CERID_SIDECAR_PORT=8889` |
-
-**Sidecar install script logic (`scripts/install-sidecar.sh`):**
+The installer ends with:
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-OS=$(uname -s)
-ARCH=$(uname -m)
-
-echo "Detecting platform..."
-
-if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
-    echo "macOS Apple Silicon detected — installing onnxruntime-silicon"
-    pip install fastembed onnxruntime-silicon
-elif [[ "$OS" == "Darwin" ]]; then
-    echo "macOS Intel detected — installing standard onnxruntime"
-    pip install fastembed onnxruntime
-elif [[ "$OS" == "Linux" ]] && command -v nvidia-smi &> /dev/null; then
-    echo "Linux + NVIDIA GPU detected — installing onnxruntime-gpu"
-    pip install fastembed onnxruntime-gpu
-elif [[ "$OS" == "Linux" ]] && command -v rocm-smi &> /dev/null; then
-    echo "Linux + AMD GPU (ROCm) detected — installing onnxruntime + MIGraphX"
-    pip install fastembed onnxruntime
-    echo "NOTE: MIGraphX EP requires manual ROCm setup. See docs."
-elif [[ "$OS" == "Linux" ]]; then
-    echo "Linux CPU-only detected — installing standard onnxruntime"
-    pip install fastembed onnxruntime
-else
-    echo "Windows/WSL detected — installing onnxruntime-directml"
-    pip install fastembed onnxruntime-directml
-fi
-
-echo "Done. Start the sidecar with: cerid-sidecar --daemon"
+echo "Start the sidecar:"
+echo "  python $CERID_ROOT/scripts/cerid-sidecar.py"
 ```
+
+`start-cerid.sh` invokes the same file with `python3`. Wiring details for the three call sites are in `docs/MODEL_PRELOAD.md`.
 
 ---
 

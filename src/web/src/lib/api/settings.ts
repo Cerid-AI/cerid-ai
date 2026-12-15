@@ -523,6 +523,14 @@ export async function scanWatchedFolder(id: string): Promise<{ status: string }>
 // Data Sources
 // ---------------------------------------------------------------------------
 
+/** Whether GET /data-sources says a source can run. `available` only when it
+    is enabled and configured. An enabled source with no provider is
+    `unavailable` with reason `not configured`. */
+export interface DataSourceAvailability {
+  status: "available" | "unavailable"
+  reason: string | null
+}
+
 /** One entry from GET /data-sources — a chat-tool lookup source (registry in
     app/data_sources), distinct from the /external-apis enrichment adapters. */
 export interface DataSourceSummary {
@@ -533,6 +541,13 @@ export interface DataSourceSummary {
   requires_api_key: boolean
   api_key_env_var: string
   domains: string[]
+  availability: DataSourceAvailability
+}
+
+/** Active means the registry can query it. Enabled-but-unconfigured is
+    `unavailable` and does not count. */
+export function dataSourceIsActive(src: DataSourceSummary): boolean {
+  return src.availability?.status === "available"
 }
 
 export async function fetchDataSources(): Promise<{ sources: DataSourceSummary[]; total: number }> {
@@ -827,7 +842,31 @@ export async function applyModelUpdates(): Promise<ApplyModelUpdatesResponse> {
 // Private Mode
 // ---------------------------------------------------------------------------
 
-export async function fetchPrivateMode(): Promise<{ enabled: boolean; level: number }> {
+/** The level the server enforces, and the operator's floor when that floor is
+ *  what holds it above the level the user asked for (multi-user mode). */
+export interface PrivateModeState {
+  level: number
+  operatorFloor: number | null
+}
+
+function parsePrivateModeState(data: unknown): PrivateModeState {
+  const d = (data ?? {}) as { level?: unknown; operator_floor?: unknown }
+  return {
+    level: typeof d.level === "number" ? d.level : 0,
+    operatorFloor: typeof d.operator_floor === "number" ? d.operator_floor : null,
+  }
+}
+
+/** A write's reply is informational: a body that cannot be read is not a failed write. */
+async function readPrivateModeState(res: Response): Promise<PrivateModeState> {
+  try {
+    return parsePrivateModeState(await res.json())
+  } catch {
+    return { level: -1, operatorFloor: null }
+  }
+}
+
+export async function fetchPrivateMode(): Promise<{ enabled: boolean; level: number; operatorFloor: number | null }> {
   const res = await fetch(`${MCP_BASE}/settings/private-mode`, { headers: mcpHeaders() })
   // Throw (not a not-private fallback) so the caller keeps its local value on a
   // server error instead of reconciling to "off" — flipping a private session
@@ -835,13 +874,13 @@ export async function fetchPrivateMode(): Promise<{ enabled: boolean; level: num
   // local (CR-020). The server returns only `level`; derive `enabled` from it.
   if (!res.ok) throw new Error(await extractError(res, `Fetch private mode failed: ${res.status}`))
   const data = await res.json()
-  const level = typeof data.level === "number" ? data.level : 0
-  return { enabled: level > 0, level }
+  const { level, operatorFloor } = parsePrivateModeState(data)
+  return { enabled: level > 0, level, operatorFloor }
 }
 
 /** Set the private-mode level. `sessionId` registers this tab, so the L4
  *  session wipe can tell the last L4 tab closing from one of several. */
-export async function enablePrivateMode(level: number = 1, sessionId?: string): Promise<void> {
+export async function enablePrivateMode(level: number = 1, sessionId?: string): Promise<PrivateModeState> {
   const res = await fetch(`${MCP_BASE}/settings/private-mode`, {
     method: "POST",
     headers: mcpHeaders({ "Content-Type": "application/json" }),
@@ -850,9 +889,10 @@ export async function enablePrivateMode(level: number = 1, sessionId?: string): 
   // WB-37: throw on failure so callers can reconcile their optimistically-set
   // local state instead of believing a write that never landed.
   if (!res.ok) throw new Error(await extractError(res, `Enable private mode failed: ${res.status}`))
+  return readPrivateModeState(res)
 }
 
-export async function disablePrivateMode(clearCache: boolean = false): Promise<void> {
+export async function disablePrivateMode(clearCache: boolean = false): Promise<PrivateModeState> {
   const res = await fetch(`${MCP_BASE}/settings/private-mode`, {
     method: "DELETE",
     headers: mcpHeaders({ "Content-Type": "application/json" }),
@@ -861,6 +901,7 @@ export async function disablePrivateMode(clearCache: boolean = false): Promise<v
   // WB-37: throw on failure so callers can reconcile their optimistically-set
   // local state instead of believing a write that never landed.
   if (!res.ok) throw new Error(await extractError(res, `Disable private mode failed: ${res.status}`))
+  return readPrivateModeState(res)
 }
 
 /**

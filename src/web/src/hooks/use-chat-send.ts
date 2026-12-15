@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { ChatMessage, KBQueryResult, MemoryRecallResult, SourceRef } from "@/lib/types"
+import type { ChatMessage, ContextSources, KBQueryResult, MemoryRecallResult, SourceRef } from "@/lib/types"
 import { MODELS } from "@/lib/types"
 import { recommendModel } from "@/lib/model-router"
 import { deduplicateChunks, formatChunkWithHeader, injectionKey, memoryToKBResult, selectDocsWithinBudget } from "@/lib/kb-utils"
@@ -10,6 +10,12 @@ import { estimateTokenCount, uuid } from "@/lib/utils"
 import { compressConversation, queryKB, recallMemories } from "@/lib/api"
 import { detectAsOf } from "@/lib/as-of"
 import { RAG_SYSTEM_PREAMBLE } from "@/lib/rag-prompt"
+import {
+  usePrivateCloudGate,
+  type CloudSendChoice,
+  type CloudSendNotice,
+  type PrivateCloudGate,
+} from "@/hooks/use-private-cloud-gate"
 
 /** How many user+assistant pairs to keep in client-side sliding window fallback. */
 const FALLBACK_KEEP_PAIRS = 3
@@ -236,20 +242,45 @@ interface UseChatSendOptions {
    *  so Memory-off matches the toolbar contextSources.memory toggle. Defaults true. */
   memoryEnabled?: boolean
 
+  /** The panel's kb / memory / external gates. A send that queries the knowledge
+   *  base itself (no shared retrieve, or a historical question) sends the same
+   *  gates the panel does. */
+  contextSources?: ContextSources
+
+  /** Server enable_context_compression. Defaults on, matching the server.
+   *  Off skips the summarizer. The client sliding window still runs. */
+  contextCompression?: boolean
+
   /** Non-empty when retrieval breached its time budget for the current query.
    *  Propagated onto the assistant ChatMessage so MessageBubble can render a
    *  warning banner explaining the answer is ungrounded. */
   degradedReason?: string
 
+  /** Private Mode send guard. Present, a send at level >= 1 to a cloud model
+   *  waits for the user: `localModel` (null when none is configured and
+   *  reachable) is offered as the default, otherwise a notice names the cloud
+   *  model and asks to confirm. Absent, sends are not gated. */
+  cloudGuard?: { localModel: string | null }
+  /** The panel's shared Private Mode gate, so other cloud paths accept through
+   *  the same set. Absent, the send keeps a gate of its own (driven by `cloudGuard`). */
+  cloudGate?: PrivateCloudGate
+
   // Callback before send (e.g. reset verification banner)
   onBeforeSend?: () => void
 }
 
+export type { CloudSendNotice, CloudSendChoice }
+
 interface UseChatSendReturn {
+  /** Set while a Private Mode send waits for the user's choice. */
+  cloudSendNotice: CloudSendNotice | null
+  resolveCloudSend: (choice: CloudSendChoice) => void
   autoRouteNotice: string | null
   lastAutoInjectCount: number
   resetAutoInjectCount: () => void
-  handleSend: (content: string, baseMessages?: ChatMessage[]) => Promise<void>
+  /** `beforeCommit` runs once the send is past the Private Mode notice, just
+   *  before the message is stored: where a re-send truncates history. */
+  handleSend: (content: string, baseMessages?: ChatMessage[], beforeCommit?: () => void) => Promise<void>
   /** Re-send the last user turn and replace its answer (D20-A). */
   handleRegenerate: () => Promise<void>
 }
@@ -285,9 +316,17 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
   // Track which artifact chunks have already been injected this session
   // so we don't re-send identical context to the model on follow-up turns
   const injectedHistoryRef = useRef<Set<string>>(new Set())
+  // Private Mode: the accepted-provider set lives in the shared gate, so the
+  // model-switch summary and automatic verification follow the same rule. A
+  // caller that passes no `cloudGate` gets one of its own.
+  const ownGate = usePrivateCloudGate(options.privateModeLevel, options.cloudGuard?.localModel ?? null)
+  const gate = options.cloudGate ?? ownGate
+  const gated = Boolean(options.cloudGuard || options.cloudGate)
+  const cloudSendNotice = gate.notice
+  const resolveCloudSend = gate.resolve
 
   const handleSend = useCallback(
-    async (content: string, baseMessages?: ChatMessage[]) => {
+    async (content: string, baseMessages?: ChatMessage[], beforeCommit?: () => void) => {
       options.onBeforeSend?.()
 
       // E1 CR-079: the conversation history this send builds on. A correction
@@ -318,6 +357,18 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
           setTimeout(() => setAutoRouteNotice(null), 8000)
         }
       }
+
+      // Private Mode: nothing leaves for a cloud model unannounced. Runs before
+      // the message is stored or any context is fetched, so cancel sends nothing.
+      if (gated) {
+        const confirmed = await gate.confirm(modelToUse)
+        if (confirmed === null) return
+        modelToUse = confirmed
+      }
+
+      // A re-send that replaces earlier turns drops them only now: cancelling
+      // the notice above must leave the conversation as it was.
+      beforeCommit?.()
 
       let convoId = options.activeId
       if (!convoId) {
@@ -406,6 +457,7 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
                     signal: injectAbort.signal,
                     excludePacks: !options.includePacks,
                     asOf,
+                    contextSources: options.contextSources,
                   },
                 )
           )
@@ -613,7 +665,11 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
 
         // Fire-and-forget: compress via backend for higher-quality pruning
         // and persist the compressed history for future turns.
-        if (options.mergeCompressedHistory && !compressingRef.current) {
+        if (
+          options.contextCompression !== false &&
+          options.mergeCompressedHistory &&
+          !compressingRef.current
+        ) {
           const capturedConvoId = convoId
           // Snapshot the exact history the compression runs on. On resolution we
           // replace only these first `originalCount` messages, preserving the
@@ -652,7 +708,7 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
         options.updateModel(options.activeId, modelToUse)
       }
     },
-    [options],
+    [options, gate, gated],
   )
 
   const resetAutoInjectCount = useCallback(() => setLastAutoInjectCount(0), [])
@@ -670,10 +726,11 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
     const lastUserIdx = msgs.findLastIndex((m) => m.role === "user")
     if (!convoId || lastUserIdx < 0 || !options.replaceMessages) return
     const lastUser = msgs[lastUserIdx]
-    options.stop?.()
     const before = msgs.slice(0, lastUserIdx)
-    options.replaceMessages(convoId, before)
-    await handleSend(lastUser.content, before)
+    await handleSend(lastUser.content, before, () => {
+      options.stop?.()
+      options.replaceMessages?.(convoId, before)
+    })
   }, [options, handleSend])
 
   // Reset session injection history when conversation changes
@@ -681,5 +738,5 @@ export function useChatSend(options: UseChatSendOptions): UseChatSendReturn {
     injectedHistoryRef.current = new Set()
   }, [options.activeId])
 
-  return { autoRouteNotice, lastAutoInjectCount, resetAutoInjectCount, handleSend, handleRegenerate }
+  return { cloudSendNotice, resolveCloudSend, autoRouteNotice, lastAutoInjectCount, resetAutoInjectCount, handleSend, handleRegenerate }
 }

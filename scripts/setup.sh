@@ -59,6 +59,25 @@ else
     cp "$CERID_ROOT/.env.example" "$ENV_FILE"
 fi
 
+# Field-encryption key: provisioned only when CERID_ENCRYPTION_KEY is absent or
+# empty in .env. An existing value is never overwritten, rotated or reformatted,
+# so re-running setup is a no-op. The helper is standard-library Python; without
+# a python3 the key is generated inline with openssl (same format).
+CERID_PYTHON="${CERID_PYTHON:-python3}"
+ENC_HELPER="$CERID_ROOT/src/mcp/utils/encryption_key.py"
+if command -v "$CERID_PYTHON" &>/dev/null && [ -f "$ENC_HELPER" ]; then
+    enc_result=$("$CERID_PYTHON" "$ENC_HELPER" ensure-env "$ENV_FILE") || enc_result="failed"
+else
+    # shellcheck source=lib/encryption-key.sh
+    . "$CERID_ROOT/scripts/lib/encryption-key.sh"
+    enc_result=$(cerid_ensure_encryption_key "$ENV_FILE") || enc_result="failed"
+fi
+case "$enc_result" in
+    created) echo "  Generated CERID_ENCRYPTION_KEY (field encryption on at first start)" ;;
+    kept)    echo "  CERID_ENCRYPTION_KEY already set — left unchanged" ;;
+    *)       echo "  WARNING: could not provision CERID_ENCRYPTION_KEY — see docs/OPERATIONS.md (Field-level encryption)" ;;
+esac
+
 # Interactive prompts for required secrets (only if empty and terminal is interactive)
 if [ -t 0 ]; then
     # Auto-generate NEO4J_PASSWORD if empty

@@ -94,6 +94,15 @@ async def index_chunk_with_hype(
     if not _hype_enabled():
         return {"enabled": False}
 
+    import config as _config
+    from core.privacy.store import derived_blocked
+    from utils.domain_privacy import KEY_PII_DOMAINS
+
+    locked = {_config.collection_name(d): d for d in KEY_PII_DOMAINS}
+    blocked = derived_blocked(artifact_id, locked.get(collection_name, ""))
+    if blocked:
+        return {"enabled": True, "n_prompts": 0, "total_tokens": 0, "skipped": blocked}
+
     # Lazy imports to avoid import-time penalty when flag is off.
     from core.retrieval.hype_index import (
         build_hype_doc_id,

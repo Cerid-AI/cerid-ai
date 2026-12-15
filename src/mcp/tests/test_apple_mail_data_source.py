@@ -88,7 +88,10 @@ class TestConfiguration:
     def test_env_var_override_takes_precedence(self, helper_path, monkeypatch):
         from plugins.apple_mail import data_source as mod
         monkeypatch.setenv("CERID_HELPER_CERIDMAIL", helper_path)
-        with patch.object(mod.shutil, "which", side_effect=AssertionError("should not call which")):
+        with patch(
+            "core.utils.swift_helper.shutil.which",
+            side_effect=AssertionError("should not call which"),
+        ):
             assert mod._resolve_helper_path() == helper_path
 
 

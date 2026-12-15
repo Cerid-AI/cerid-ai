@@ -7,7 +7,9 @@ import { Badge } from "@/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { FileText, Upload, Sparkles, Loader2, Check, Send } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { useQueryClient } from "@tanstack/react-query"
 import { uploadFile, queryKB } from "@/lib/api"
+import { invalidateKnowledgeCounts } from "@/lib/invalidate-knowledge-counts"
 import { useDragDrop } from "@/hooks/use-drag-drop"
 import { SamplePackTab } from "@/components/setup/sample-pack-tab"
 
@@ -81,6 +83,7 @@ function formatIngestError(err: unknown, filename: string): string {
 }
 
 export function FirstDocumentStep({ state, onChange, hasAnsweringModel = true }: FirstDocumentStepProps) {
+  const queryClient = useQueryClient()
   const [phase, setPhase] = useState<Phase>(state.ingested ? "chat" : "choose")
   const [ingestError, setIngestError] = useState<string | null>(null)
   const [ingestProgress, setIngestProgress] = useState<string | null>(null)
@@ -108,6 +111,7 @@ export function FirstDocumentStep({ state, onChange, hasAnsweringModel = true }:
       // Use manual categorization in wizard — AI categorization is unreliable
       // before providers are configured, and adds 2-5s latency
       await uploadFile(file, { categorizeMode: "manual", domain: "general", skipQuality: true, skipMetadata: true })
+      invalidateKnowledgeCounts(queryClient)
       setIngestProgress(null)
       // No artificial wait here — the backend's query retry on empty results
       // handles ChromaDB's write-flush window (usually <100ms but can spike on
@@ -124,7 +128,7 @@ export function FirstDocumentStep({ state, onChange, hasAnsweringModel = true }:
     } finally {
       uploadInFlight.current = false
     }
-  }, [state, onChange])
+  }, [state, onChange, queryClient])
 
   const handleSampleContent = useCallback(async () => {
     if (uploadInFlight.current) return
@@ -153,6 +157,7 @@ export function FirstDocumentStep({ state, onChange, hasAnsweringModel = true }:
         await uploadFile(file, { domain: "general", categorizeMode: "manual" })
       }
 
+      invalidateKnowledgeCounts(queryClient)
       setIngestProgress(null)
       setPhase("chat")
       onChange({ ...state, ingested: true, documentCount: Math.max(state.documentCount, 1) })
@@ -163,7 +168,7 @@ export function FirstDocumentStep({ state, onChange, hasAnsweringModel = true }:
     } finally {
       uploadInFlight.current = false
     }
-  }, [state, onChange])
+  }, [state, onChange, queryClient])
 
   const handleQuery = useCallback(async (text: string) => {
     if (!text.trim()) return

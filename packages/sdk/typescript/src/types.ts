@@ -20,6 +20,22 @@ export interface CeridClientOptions {
   clientId: string;
   /** Optional API key (X-API-Key header). Only required when server has CERID_API_KEY set. */
   apiKey?: string;
+  /**
+   * Anneal run id (X-Anneal-Run). Sent only when baseUrl is on this machine.
+   * A third-party host gets the request id and not the run id.
+   */
+  runId?: string;
+  /**
+   * Per-client credential (X-Client-Key), required by a server that registered
+   * a credential for this client id; the spans, hub and conversation-write
+   * grants are honoured only under it.
+   */
+  clientKey?: string;
+  /**
+   * Operator credential (X-Operator-Key). Sent only on `spans.unmask`, which
+   * is an operator-level act; never on other requests.
+   */
+  operatorKey?: string;
   /** Optional custom fetch implementation (defaults to globalThis.fetch). */
   fetch?: typeof globalThis.fetch;
   /** Default per-request timeout in milliseconds. */
@@ -60,6 +76,8 @@ export interface QueryRequest {
    * result with earlier versions carries `history`.
    */
   as_of?: string | null;
+  /** Narrow retrieval to chunks whose stored metadata matches (one key is honoured). */
+  metadata_filter?: Record<string, unknown> | null;
 }
 
 export interface HallucinationCheckRequest {
@@ -175,9 +193,31 @@ export interface SearchRequest {
 // Response types
 // ---------------------------------------------------------------------------
 
+/**
+ * One cited row. A web row has `source_type: "external"`, its `source_url`,
+ * `fetched_at` and, when the source gives one, `published_at`. A row whose
+ * document was stamped with them at ingest carries `repo_sig`, `importance`
+ * and `ts`; custom ingest metadata comes back under `metadata`.
+ */
+export interface QuerySource {
+  content?: string;
+  relevance?: number;
+  artifact_id?: string;
+  domain?: string;
+  source_type?: "kb" | "memory" | "external" | "wiki" | string;
+  source_url?: string;
+  fetched_at?: string;
+  published_at?: string;
+  repo_sig?: string;
+  importance?: number | string;
+  ts?: string;
+  metadata?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface QueryResponse {
   context: string;
-  sources: Array<Record<string, unknown>>;
+  sources: QuerySource[];
   confidence: number;
   domains_searched: string[];
   total_results: number;
@@ -231,6 +271,8 @@ export interface HealthResponse {
   version: string;
   services: Record<string, string>;
   features: Record<string, boolean>;
+  /** The embedding vector-space verdict: status, checked_at, counts, and per-collection reports under `mismatched` and `collections`. */
+  embedding_vector_space?: Record<string, unknown> | null;
   [key: string]: unknown;
 }
 
@@ -380,5 +422,130 @@ export interface IngestExternalResponse {
   skipped: number;
   errors: Array<Record<string, unknown>>;
   source_type: string;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Protected spans (estate deployments; a public server answers 404)
+// ---------------------------------------------------------------------------
+
+/**
+ * Masked kinds. Account numbers are ordinary (2026-12-08) and are no kind;
+ * ssn, tax-id, identity and card tokens always carry the last four, pin and
+ * secret never do.
+ */
+export type SpanKind =
+  | "ssn" | "identity" | "tax-id" | "card" | "dob" | "pin" | "secret" | "address" | "health";
+
+export interface SpanStatsResponse {
+  store_ready: boolean;
+  definite: { by_kind: Record<string, number> };
+  candidate: { by_kind: Record<string, Record<string, number>> };
+  enrichment_pending: number;
+}
+
+export interface SpanCandidate {
+  candidate_id: string;
+  artifact_id: string;
+  owner_kind: "artifact" | "memory" | "conversation" | string;
+  domain: string;
+  kind: SpanKind;
+  /** The candidate's value: for the local model only. */
+  value: string;
+  /** Up to ~400 characters of context, the candidate shown as `[candidate <kind>]`. */
+  context_masked: string;
+}
+
+export interface SettleSpanRequest {
+  candidate_id: string;
+  verdict: "mask" | "ordinary";
+  by: "script" | "local" | "overlord";
+  reason: string;
+}
+
+export interface SettleSpanResponse {
+  candidate_id: string;
+  state: string;
+  chunks_rewritten: number;
+}
+
+/**
+ * Each text with its spans in prompt form, `[kind ••••1234]`. No offsets or
+ * kinds per span: they would tell a caller which guesses are registered.
+ */
+export interface MaskTextsResponse {
+  texts: string[];
+}
+
+/** Kinds the operator may register; account numbers are ordinary and refused. */
+export type RegistryEntryKind = "ssn" | "tax-id" | "identity" | "card" | "dob" | "pin";
+
+/** `POST /sdk/v1/spans/registry`. `last4` only for a value with 8 or more digits
+ * whose kind shows a tail (never pin); `already_registered` answers an add,
+ * `removed` a remove. */
+export interface RegistryEntryResponse {
+  ok: boolean;
+  kind: RegistryEntryKind;
+  last4?: string;
+  already_registered?: boolean;
+  removed?: boolean;
+}
+
+export interface RegistryListResponse {
+  counts: Array<{ kind: string; source: string; count: number }>;
+  operator_entries: Array<{ kind: RegistryEntryKind; last4?: string; source: "operator"; added_at: string }>;
+}
+
+export interface UnmaskSpansResponse {
+  /** span id -> value; a secret maps to null and is listed under `vault`. */
+  values: Record<string, string | null>;
+  vault: string[];
+  missing: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Hub reads (estate deployments)
+// ---------------------------------------------------------------------------
+
+export interface ArtifactListParams {
+  domain?: string;
+  limit?: number;
+  offset?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Conversations (estate deployments)
+// ---------------------------------------------------------------------------
+
+export interface ConversationTurn {
+  role: string;
+  content: string;
+  id?: string;
+  timestamp?: string;
+  createdAt?: string;
+  model?: string;
+}
+
+/** Fields a caller may set; anything else (sourcesUsed, owner_client) is the server's. */
+export interface ConversationWrite {
+  id: string;
+  messages: ConversationTurn[];
+  title?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  model?: string;
+}
+
+export interface ConversationWriteResponse {
+  /** The id written, or null when Private Mode skipped the write. */
+  saved: string | null;
+  spans: { masked: number };
+}
+
+export interface ConversationExport {
+  id: string;
+  messages: Array<ConversationTurn & Record<string, unknown>>;
+  sources: Array<Record<string, unknown>>;
+  sources_dropped: number;
   [key: string]: unknown;
 }

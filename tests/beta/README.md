@@ -8,26 +8,89 @@ the usage comment at the top of `run.sh`).
 
 Every tier reads the stack it tests from `lib/target.sh` (shell) or
 `lib/target.py` (the conftests) — nothing else in this tree keeps a port, a
-docker network or a container name.
+docker network or a container name. `./tests/beta/run.sh --help` prints the
+same variables and the defaults below.
 
 | `BETA_TARGET` | Stack | MCP / GUI (host) | Network | Containers |
 |---|---|---|---|---|
-| `live` (default) | personal, `scripts/start-cerid.sh` | `http://localhost:8888` / `http://localhost:3000` | `llm-network` | `ai-companion-mcp`, … |
-| `isolated` | sandbox overlay, `scripts/start-sandbox.sh` | `http://localhost:8898` / `http://localhost:3010` | `cerid-sandbox-llm-network` | `ai-companion-mcp-sandbox`, … |
-
-Host ports honour the same `CERID_PORT_*` overrides the compose file and the
-start scripts read; the in-network URL the docker tiers use
-(`BETA_MCP_BASE`, `http://ai-companion-mcp:8888`) is the same on every stack
-because each overlay aliases its MCP container on its own bridge.
+| `live` (default) | personal, `scripts/start-cerid.sh` | `http://localhost:8888` / `http://localhost:3000` | `llm-network` | `ai-companion-mcp`, …, `cerid-web` |
+| `isolated` | sandbox overlay, `scripts/start-sandbox.sh` | `http://localhost:8898` / `http://localhost:3010` | `cerid-sandbox-llm-network` | `ai-companion-mcp-sandbox`, …, `cerid-web-sandbox` |
 
 ```bash
 ./tests/beta/run.sh --smoke                       # the live stack
 BETA_TARGET=isolated ./tests/beta/run.sh --smoke  # the sandbox stack
 ```
 
-`scripts/tests/test_beta_target.py` holds the two resolvers to the same values
-and fails on any literal port or container name that appears elsewhere under
-`tests/beta`.
+### Variables
+
+Unset, or set equal to the default for the selected `BETA_TARGET`, is not an
+override. `run.sh` exports the resolved values and each tier sources the
+resolver again; that second source must not look like a new override.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `BETA_TARGET` | `live` | `live` or `isolated`. `isolated` is always an override. |
+| `BETA_CONTAINER_PREFIX` | `ai-companion` | `${PREFIX}-mcp`, `-neo4j`, `-chroma`, `-redis`, plus the suffix (`""` or `-sandbox`). |
+| `BETA_WEB_PREFIX` | `cerid-web` | Web container `${BETA_WEB_PREFIX}${SUFFIX}`. Does not follow `BETA_CONTAINER_PREFIX` — the personal stack's web container is not an `ai-companion` name. |
+| `BETA_WEB_CONTAINER` | (derived) | When set, replaces the web name above. |
+| `BETA_DOCKER_NETWORK` | `llm-network` / `cerid-sandbox-llm-network` | Network the MCP container is attached to. |
+| `BETA_MCP_URL` | `http://localhost:${BETA_MCP_PORT}` | Host API base. |
+| `BETA_GUI_BASE` | `http://localhost:${BETA_GUI_PORT}` | Host GUI base. `BETA_GUI_URL` is an alias: if only `BETA_GUI_URL` is set, it is the base; if both are set, `BETA_GUI_BASE` wins and `BETA_GUI_URL` is exported equal to it. |
+| `BETA_MCP_BASE` | `http://ai-companion-mcp:8888` | In-network URL the docker tiers use. |
+| `CERID_PORT_MCP` | `8888` / `8898` | Host MCP port. |
+| `CERID_PORT_GUI` | `3000` / `3010` | Host GUI port. |
+| `CERID_PORT_NEO4J` | `7474` / `7484` | Host Neo4j port. |
+| `CERID_PORT_CHROMA` | `8001` / `8011` | Host Chroma port. |
+| `CERID_PORT_REDIS` | `6379` / `6389` | Host Redis port. |
+
+Derived, not inputs: `BETA_CONTAINER_SUFFIX`, the four service container
+names, `BETA_CHROMA_URL`, `BETA_NEO4J_URL`, `BETA_START_HINT`,
+`COMPOSE_PROJECT_NAME` (`cerid-sandbox` when isolated, otherwise untouched),
+and `BETA_ON_LIVE_STACK`.
+
+`BETA_ON_LIVE_STACK` is `1` only when no override is set (the pure live
+stack). It is `0` for `BETA_TARGET=isolated` and for any real override.
+`smoke.sh` runs `scripts/validate-env.sh` only when it is `1`, because that
+script probes the live stack by its own container names.
+
+`BETA_MCP_BASE` stays `http://ai-companion-mcp:8888` on every stack. Each
+overlay aliases its own MCP container as `ai-companion-mcp` on its own
+bridge, and the container port does not move. That alias reaches the
+personal stack only when `BETA_DOCKER_NETWORK` is `llm-network`. On any
+other network it is the sandbox's MCP.
+
+### Fail-closed
+
+When any override is set and a resolved value would still reach the personal
+stack, both resolvers stop. The error names each variable and the value:
+
+- a host URL (`BETA_MCP_URL`, `BETA_GUI_BASE` / `BETA_GUI_URL`,
+  `BETA_CHROMA_URL`, `BETA_NEO4J_URL`) whose origin is `localhost` or
+  `127.0.0.1` on port `8888` or `3000` (`http` or `https`, any case, with or
+  without a path)
+- a container name equal to `ai-companion-mcp`, `ai-companion-neo4j`,
+  `ai-companion-chroma`, `ai-companion-redis`, or `cerid-web`
+- `BETA_DOCKER_NETWORK` equal to `llm-network`
+
+The in-network alias is allowed when the network is not `llm-network`. It is
+named in the same error when an override leaves the network on
+`llm-network`, because on that bridge the alias is the personal stack's MCP.
+
+A half-override is the usual mistake: `BETA_DOCKER_NETWORK` pointed at a
+sandbox bridge while the host URLs and container names are still the live
+ones, or `BETA_TARGET=isolated` with the network forced back to
+`llm-network`. The pure live defaults are not an override, so a normal
+`./tests/beta/run.sh` still reaches the personal stack.
+
+`scripts/tests/test_beta_target.py` holds the two resolvers to the same
+values, including the text of a refusal, and fails on any literal port or
+`ai-companion-*` service name elsewhere under `tests/beta`.
+`scripts/tests/test_beta_sandbox_reach.py` runs `run.sh`, `smoke.sh`,
+`performance.sh` and `security.sh` with sandbox overrides and no docker
+daemon: stand-ins for `docker`, `curl`, `npx`, `npm` and `python3` log every
+argument, and the log must not contain `8888`, `3000`, or a live container
+name. Both files are collected by `pytest scripts/tests/`, which the `test`
+job runs via `scripts/ci/test.sh`.
 
 ## Desktop smoke (packaged app)
 
@@ -90,8 +153,13 @@ runs. Each check is host-side (no container exec beyond `docker inspect` /
 | S-05 | Redis ping |
 | S-06 | Frontend reachable |
 | S-07 | MCP `/collections` endpoint |
-| S-08 | `scripts/validate-env.sh --quick` |
+| S-08 | `scripts/validate-env.sh --quick` (containers, configured sidecar, rerank provider, embedding pair) |
 | S-09 | Gateway `/api/bifrost/*` returns 404 |
+
+S-08 runs that `--quick` probe. Besides container health it checks a configured
+sidecar `GET /health`, the configured rerank provider, and that `EMBEDDING_MODEL`
+matches `EMBEDDINGS_PROVIDER` (and `QUENCHFORGE_EMBED_MODEL` when the provider
+is quenchforge). The Ollama probe only checks that `OLLAMA_URL` answers `/api/tags`.
 
 ## S-09: Bifrost route removed
 

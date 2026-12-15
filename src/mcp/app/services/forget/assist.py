@@ -8,10 +8,10 @@ entities with those, memory rows read straight from Chroma (recall would
 reinforce the memories it found), and a term match over conversation titles
 and messages. Items already forgotten are left out.
 
-Grouping runs on the ``forget_assist`` stage, which never leaves the machine.
-When the local model is unavailable the caller learns ``needs_consent`` and
-may ask again with ``allow_cloud``; the cloud stage is refused under the
-local-only profile and in Private Mode. The model only sorts candidate
+Grouping runs on the ``forget_assist`` stage, routed like any other stage: a
+cloud call masks key-PII spans. When no model answers the caller learns
+``needs_consent`` and may ask again with ``allow_cloud``; the cloud stage is
+refused under the local-only profile and in Private Mode. The model only sorts candidate
 numbers into groups: a number it invents is dropped and a candidate it leaves
 out lands in "Other matches", so nothing reaches the user that the search did
 not find, and nothing the search found is hidden.
@@ -69,10 +69,10 @@ def scope_terms(scope: str) -> list[str]:
 def readable_domains(domains: list[str] | None) -> list[str]:
     """The knowledge-base domains a search covers. Conversations are searched
     on their own: their memories and transcripts are not documents."""
-    from utils.domain_privacy import owner_domains, sensitive_domains_opted_in, visible_domains
+    from utils.domain_privacy import owner_domains, visible_domains
 
     base = list(domains) if domains is not None else owner_domains()
-    visible = visible_domains(base, include_sensitive=sensitive_domains_opted_in()) or []
+    visible = visible_domains(base) or []
     return [d for d in visible if d != _CONVERSATIONS_DOMAIN]
 
 

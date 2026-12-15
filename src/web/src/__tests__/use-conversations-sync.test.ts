@@ -24,20 +24,37 @@ describe("useConversations cloud sync", () => {
     vi.clearAllMocks()
   })
 
-  it("syncs conversation to server on create", async () => {
+  it("does not sync an empty draft, and syncs the first message", async () => {
     const { result } = renderHook(() => useConversations())
-    act(() => { result.current.create("openrouter/openai/gpt-4o-mini") })
+    await vi.waitFor(() => {
+      expect(api.fetchSyncedConversations).toHaveBeenCalledTimes(1)
+    })
+    let id = ""
+    act(() => { id = result.current.create("openrouter/openai/gpt-4o-mini") })
+    expect(api.syncConversation).not.toHaveBeenCalled()
+    act(() => {
+      result.current.addMessage(id, { id: "m1", role: "user", content: "hello", timestamp: 1 })
+    })
     await vi.waitFor(() => {
       expect(api.syncConversation).toHaveBeenCalledTimes(1)
     })
+    expect(api.syncConversation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id,
+        messages: [expect.objectContaining({ content: "hello" })],
+      }),
+    )
   })
 
   it("moves a removed conversation to the Trash through the forget engine", async () => {
     const { result } = renderHook(() => useConversations())
-    let id: string
+    let id = ""
     act(() => { id = result.current.create("openrouter/openai/gpt-4o-mini") })
+    act(() => {
+      result.current.addMessage(id, { id: "m1", role: "user", content: "hello", timestamp: 1 })
+    })
     vi.mocked(api.syncConversation).mockClear()
-    act(() => { result.current.remove(id!) })
+    act(() => { result.current.remove(id) })
     await vi.waitFor(() => {
       expect(api.forgetSubjects).toHaveBeenCalledWith([{ kind: "conversation", id: id! }], "trash")
     })
@@ -158,13 +175,21 @@ describe("useConversations cloud sync", () => {
     })
 
     vi.mocked(api.syncConversation).mockRejectedValueOnce(new Error("500"))
-    act(() => { result.current.create("openrouter/openai/gpt-4o-mini") })
+    let failedId = ""
+    act(() => { failedId = result.current.create("openrouter/openai/gpt-4o-mini") })
+    act(() => {
+      result.current.addMessage(failedId, { id: "m1", role: "user", content: "hello", timestamp: 1 })
+    })
     await vi.waitFor(() => {
       expect(result.current.syncFailing).toBe(true)
     })
 
     vi.mocked(api.syncConversation).mockResolvedValueOnce(undefined)
-    act(() => { result.current.create("openrouter/openai/gpt-4o-mini") })
+    let okId = ""
+    act(() => { okId = result.current.create("openrouter/openai/gpt-4o-mini") })
+    act(() => {
+      result.current.addMessage(okId, { id: "m2", role: "user", content: "again", timestamp: 2 })
+    })
     await vi.waitFor(() => {
       expect(result.current.syncFailing).toBe(false)
     })

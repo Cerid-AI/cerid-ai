@@ -77,6 +77,35 @@ describe("PermissionsStep", () => {
     expect(screen.getByTestId("permission-row-full-disk-access")).toBeInTheDocument()
   })
 
+  it("renders exactly one row per category returned by getAll, photos included", async () => {
+    const cats = ["microphone", "calendar", "reminders", "contacts", "photos", "full-disk-access"]
+    render(<PermissionsStep />)
+    await screen.findByTestId("permission-row-photos")
+    const rows = document.querySelectorAll('[data-testid^="permission-row-"]')
+    expect(rows).toHaveLength(6)
+    expect(Array.from(rows).map((r) => r.getAttribute("data-testid"))).toEqual(
+      cats.map((c) => `permission-row-${c}`),
+    )
+  })
+
+  it("renders a row for an unknown category instead of blanking the list", async () => {
+    mockGetAll.mockResolvedValue([
+      ...sampleAll(),
+      { category: "screen-recording", status: "denied", required: false, description: "Screen" },
+    ])
+    render(<PermissionsStep />)
+    const row = await screen.findByTestId("permission-row-screen-recording")
+    expect(row).toHaveTextContent("screen-recording")
+    expect(document.querySelectorAll('[data-testid^="permission-row-"]')).toHaveLength(7)
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId("permission-grant-screen-recording"))
+    await waitFor(() => {
+      expect(mockOpenExternal).toHaveBeenCalledWith(
+        "x-apple.systempreferences:com.apple.preference.security",
+      )
+    })
+  })
+
   it("clicking Grant on not-determined microphone calls request()", async () => {
     mockRequest.mockResolvedValue({ category: "microphone", status: "granted", required: false, description: "Mic" })
     mockGetAll

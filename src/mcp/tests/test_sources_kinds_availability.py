@@ -79,18 +79,23 @@ def test_helper_kinds_flagged_requires_desktop():
     assert _kind_requires_desktop("folder") is False
 
 
-def test_helper_kind_requires_desktop_when_helper_missing(monkeypatch):
-    import shutil
+def _ceridmail_at(monkeypatch, path):
+    """Decide the ceridmail lookup here. It also finds a helper built under
+    packages/desktop/swift/build or named by env, so stubbing shutil.which
+    alone let a developer's local build answer for the test."""
+    import core.ingest.sources.connectors.apple_mail as apple_mail
 
-    monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+    monkeypatch.setattr(apple_mail, "_helper_path", lambda: path)
+
+
+def test_helper_kind_requires_desktop_when_helper_missing(monkeypatch):
+    _ceridmail_at(monkeypatch, None)
     oauth = oauth_connector_kinds()
     assert _kind_availability("apple_mail", oauth) == "requires_desktop"
 
 
 def test_helper_kind_available_when_helper_present(monkeypatch):
-    import shutil
-
-    monkeypatch.setattr(shutil, "which", lambda *a, **k: "/usr/local/bin/helper")
+    _ceridmail_at(monkeypatch, "/usr/local/bin/ceridmail")
     oauth = oauth_connector_kinds()
     assert _kind_availability("apple_mail", oauth) == "available"
 
@@ -120,9 +125,7 @@ def _kinds_client() -> TestClient:
 
 
 def test_kinds_endpoint_reports_requires_desktop_and_allowed_roots(monkeypatch):
-    import shutil
-
-    monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+    _ceridmail_at(monkeypatch, None)
     with patch(
         "app.routers.sources._check_clipboard_daemon",
         return_value=HealthProbeResult(ok=False, detail="daemon heartbeat absent"),

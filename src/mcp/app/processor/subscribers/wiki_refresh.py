@@ -218,6 +218,45 @@ def _is_junk_entity_for_enqueue(slug: str) -> bool:
         return False
 
 
+def is_junk_name_for_enqueue(name: str) -> bool:
+    """The enqueue gate's junk verdict for an already-known entity name.
+
+    Same composition as :func:`_is_junk_entity_for_enqueue` without the Neo4j
+    read, for callers (the contradiction resolver) that already hold the name.
+    Fails open (not junk).
+    """
+    if not name:
+        return False
+    try:
+        from app.services.external_apis.wiki_enrichment import infer_entity_type  # noqa: PLC0415
+        from core.agents.entity_extraction import is_junk_entity  # noqa: PLC0415
+
+        return is_junk_entity(name, entity_type_unknown=infer_entity_type(name) == "unknown")
+    except Exception as exc:  # noqa: BLE001 — observability boundary
+        log_swallowed_error("processor.subscribers.wiki_refresh.junk_name", exc)
+        return False
+
+
+def _stamp_sweep_drop(slug: str, reason: str) -> None:
+    """Best-effort ``mark_summary_attempt`` for a sweep enqueue dropped here."""
+    try:
+        from datetime import datetime, timezone
+
+        from app.db.neo4j.wiki import mark_summary_attempt  # noqa: PLC0415
+        from app.deps import get_neo4j  # noqa: PLC0415
+
+        driver = get_neo4j()
+        if driver is None:
+            return
+        mark_summary_attempt(driver, slug, datetime.now(tz=timezone.utc).isoformat(), reason)
+    except Exception as exc:  # noqa: BLE001 — bookkeeping only
+        log_swallowed_error(
+            "processor.subscribers.wiki_refresh.stamp_sweep_drop",
+            exc,
+            context={"slug": slug, "reason": reason},
+        )
+
+
 def enqueue_refresh(slug: str, *, force: bool = False, origin: str = "live") -> bool:
     """Enqueue a WikiRefreshJob for ``slug`` after the junk + debounce checks.
 
@@ -241,9 +280,18 @@ def enqueue_refresh(slug: str, *, force: bool = False, origin: str = "live") -> 
 
     if _is_junk_entity_for_enqueue(slug):
         logger.debug("wiki_refresh.skip_junk slug=%s", slug)
+        if origin == "sweep":
+            # A silent drop stamps nothing, so the backfill's gap query would
+            # re-pick this junk entity every run and let it hold a slot of the
+            # per-run budget forever. Record the attempt so the backoff and the
+            # /health breakdown see it.
+            _stamp_sweep_drop(slug, "junk_entity_name")
         return False
 
-    if not force and not _try_acquire_debounce(slug):
+    # The debounce exists to stop ingest-event write amplification. A sweep
+    # enqueue is the catch-up path itself: debouncing it drops gap work for
+    # any slug an ingest event touched in the last few minutes.
+    if not force and origin != "sweep" and not _try_acquire_debounce(slug):
         logger.debug("wiki_refresh.debounced slug=%s", slug)
         return False
 

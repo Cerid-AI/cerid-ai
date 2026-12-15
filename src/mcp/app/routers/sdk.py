@@ -12,23 +12,24 @@ domain scoping.  See ``config.settings.CONSUMER_REGISTRY`` for the
 per-consumer configuration and ``docs/SDK_GUIDE.md`` for the endpoint
 catalogue.
 
-``X-Client-ID`` is SELF-ASSERTED and is not an access-control boundary.
-It is an unauthenticated request header, so a caller can name any consumer
-in the registry and receive that consumer's ``allowed_domains`` and rate
-budget. This is not a privilege escalation in the shipping single-user
-model — every one of these routes already requires the one shared
-``X-API-Key``, so a caller who can reach them can reach all domains
-anyway — but it means the registry's ``strict_domains`` walls scope
-well-behaved consumers rather than contain hostile ones. Read it as
-routing configuration, not authorization. Turning it into a boundary
-needs per-consumer credentials, which is a post-1.0 change.
+``X-Client-ID`` is SELF-ASSERTED. It is an unauthenticated request header,
+so a caller who holds the shared ``X-API-Key`` can name any consumer in
+the registry and receive that consumer's ``allowed_domains`` and rate
+budget. For an entry that does not set ``sdk_credential_env``, that is
+still routing configuration: the ``strict_domains`` wall scopes
+well-behaved consumers rather than containing hostile ones. An entry that
+sets ``sdk_credential_env`` (the NAME of an env var, never the value) opts
+into a real boundary on ``/sdk/v1``: the caller must send that variable's
+value as ``X-Client-Key`` or the claim is refused. See
+``app/middleware/sdk_client_credential.py``. Entries without the key are
+unchanged, which is how a sibling opts in without a flag day.
 """
 from __future__ import annotations
 
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel
 
 import config
@@ -49,6 +50,7 @@ from app.models.sdk import (
     SDKForgetPreviewResponse,
     SDKHallucinationResponse,
     SDKHealthResponse,
+    SDKIngestRequest,
     SDKLLMCompleteRequest,
     SDKLLMCompleteResponse,
     SDKMemoryExtractAcceptedResponse,
@@ -57,6 +59,8 @@ from app.models.sdk import (
     SDKMemoryRecallRequest,
     SDKMemoryRecallResponse,
     SDKQueryResponse,
+    SDKReferenceRequest,
+    SDKReferenceResponse,
     SDKSearchRequest,
     SDKSearchResponse,
 )
@@ -73,11 +77,18 @@ from app.routers.plugins import list_plugins
 from app.routers.sdk_version import SDK_VERSION
 from app.services.external_ingest import ExternalIngestRequest, IngestResult, ingest_external
 from app.services.ingest_ontology import OntologyError, apply_ontology
-from app.services.ingestion import ingest_content, ingest_file
+from app.services.ingestion import (
+    accepted_file_domain,
+    cite_reference,
+    ingest_content,
+    ingest_file,
+    require_permanode_id,
+)
 from app.services.private_mode import private_blocks
 from app.services.request_policy import build_request_context
 from core.processor.job import JobState
 from core.utils.swallowed import log_swallowed_error
+from utils.suite_spine import note_retrieval_rows
 
 
 # --- Response models (generated: single-return dict-literal routes) ---
@@ -116,6 +127,8 @@ class SdkIngestVoiceNoteResponse(BaseModel):
 
 
 router = APIRouter(prefix="/sdk/v1", tags=["SDK"])
+
+_PERMANODE_CLIENT = "cerid-anneal"
 
 _503 = {"description": "One or more backend services unavailable"}
 _422 = {"description": "Invalid request parameters"}
@@ -215,41 +228,182 @@ def _reject_restricted(result: Any) -> Any:
 
 
 def _writable_domains(request: Request) -> list[str] | None:
-    """The consumer's allow-list minus its record-typed read grants.
+    """Domains this consumer may write into the corpus.
 
-    A ``record_types`` entry narrows what the consumer READS in that domain;
-    it is not a licence to write there. None = every domain.
+    Absent ``write_domains``: ``allowed_domains`` minus record-typed read
+    grants, or None when ``allowed_domains`` is None (every domain). A
+    ``record_types`` entry narrows what the consumer reads in that domain;
+    it is not a licence to write there.
+
+    Present ``write_domains``: that list, in its own order, intersected with
+    the domains the consumer may read. When ``allowed_domains`` is None the
+    intersection is the list itself. ``write_domains: []`` writes no corpus
+    domain. The key does not narrow reads.
+
+    ``write_only_domains`` is unioned after that intersection, in its own
+    order, skipping names already present. It does not narrow the
+    intersection, and the read allow-list does not consult it. When the
+    intersection is None (every domain), the union stays None. Absent or
+    empty, it adds nothing.
     """
     from app.services.request_policy import build_request_context
 
     ctx = build_request_context(client_id=request.headers.get("x-client-id", "gui"))
     allowed = ctx.allowed_domains_list()
-    if allowed is None:
-        return None
     read_only = ctx.domain_record_types_dict() or {}
-    return [d for d in allowed if d not in read_only]
+    if allowed is None:
+        readable: list[str] | None = None
+    else:
+        readable = [d for d in allowed if d not in read_only]
+
+    listed = ctx.write_domains_list()
+    if listed is None:
+        base = readable
+    elif readable is None:
+        base = list(listed)
+    else:
+        readable_set = set(readable)
+        base = [d for d in listed if d in readable_set]
+
+    extra = ctx.write_only_domains_list()
+    if not extra or base is None:
+        return base
+    seen = set(base)
+    added: list[str] = []
+    for domain in extra:
+        if domain in seen:
+            continue
+        seen.add(domain)
+        added.append(domain)
+    return [*base, *added]
 
 
-def _ensure_domain_allowed(request: Request, domain: str) -> None:
+def _require_write_grant(
+    request: Request, domain: str, *, resolve_empty: bool = False,
+) -> str:
+    """The one write-grant check for every ``/sdk/v1`` write.
+
+    Returns the domain the write may use. 403
+    ``consumer_domain_restricted`` when a restricted consumer names a
+    domain outside ``_writable_domains`` (the read intersection, narrowed
+    by ``write_domains`` when that key is present, then unioned with
+    ``write_only_domains``). A grant of None may write any domain,
+    including the empty string a caller later defaults.
+
+    ``resolve_empty`` is only for a caller-supplied domain that may be
+    omitted: one writable domain fills it in, several is 422. A target
+    that was already resolved (an artifact's domain, a hard-coded store
+    domain) leaves it false, so an empty domain is a 403 rather than a
+    guess.
+    """
     allowed = _writable_domains(request)
-    if allowed is not None and domain not in allowed:
+    if allowed is None:
+        return domain
+    if not domain and resolve_empty:
+        if len(allowed) == 1:
+            return allowed[0]
+        raise HTTPException(
+            status_code=422,
+            detail="domain is required for this consumer",
+        )
+    if domain not in allowed:
+        raise _restricted_http()
+    return domain
+
+
+def _may_read_domain(request: Request, domain: str) -> bool:
+    """Whether this consumer may read ``domain``: its allow-list, less
+    record-typed grants and the read-locked domains."""
+    from utils.domain_privacy import is_read_locked
+
+    client_id = request.headers.get("x-client-id", "gui")
+    if is_read_locked(domain, client_id):
+        return False
+    ctx = build_request_context(client_id=client_id)
+    allowed = ctx.allowed_domains_list()
+    if allowed is None:
+        return True
+    return domain in allowed and domain not in (ctx.domain_record_types_dict() or {})
+
+
+def _hide_unreadable(request: Request, result: Any) -> Any:
+    """An ingest result names no artifact in a domain the caller may not read:
+    not a duplicate's domain or filename, a near duplicate, or a related file."""
+    if not isinstance(result, dict):
+        return result
+    held = result.get("domain")
+    readable = isinstance(held, str) and bool(held) and _may_read_domain(request, held)
+    hidden = dict(result)
+    if result.get("status") == "duplicate" and not readable:
+        hidden.pop("domain", None)
+        hidden.pop("duplicate_of", None)
+    # The near-duplicate search runs in the ingest domain.
+    if not readable:
+        hidden.pop("near_duplicate_of", None)
+    related = result.get("related")
+    if isinstance(related, list):
+        hidden["related"] = [
+            r for r in related
+            if isinstance(r, dict)
+            and isinstance(r.get("domain"), str)
+            and r["domain"]
+            and _may_read_domain(request, r["domain"])
+        ]
+    return hidden
+
+
+def _write_only_for(request: Request) -> frozenset[str]:
+    """The ``write_only_domains`` this consumer may not also read."""
+    from app.services.request_policy import build_request_context
+
+    ctx = build_request_context(client_id=request.headers.get("x-client-id", "gui"))
+    extra = ctx.write_only_domains_list() or []
+    allowed = ctx.allowed_domains_list()
+    if allowed is None:
+        return frozenset()
+    read_only = ctx.domain_record_types_dict() or {}
+    readable = {d for d in allowed if d not in read_only}
+    return frozenset(d for d in extra if d not in readable)
+
+
+def _require_removal_grant(request: Request, art: dict[str, Any]) -> None:
+    """Delete and forget: the write grant, then sole authorship in a write-only domain.
+
+    A write-only domain holds the owner's corpus as well as this consumer's
+    writes, and the consumer cannot read it. Artifact ids are
+    content-addressed, so another consumer's identical text lands on the same
+    node. There the consumer may remove an artifact only when every recorded
+    writer is itself (``writers``, kept by ``create_artifact`` and
+    ``ingest_content``). A node with no ``writers`` predates the record and is
+    never removable this way.
+    """
+    domain = art.get("domain") or ""
+    _require_write_grant(request, domain)
+    if domain not in _write_only_for(request):
+        return
+    client_id = request.headers.get("x-client-id") or ""
+    writers = set(art.get("writers") or [])
+    if not client_id or writers != {client_id}:
         raise _restricted_http()
 
 
 def _resolve_write_domain(request: Request, domain: str) -> str:
-    allowed = _writable_domains(request)
-    if allowed is None:
-        return domain
-    if domain:
-        if domain not in allowed:
-            raise _restricted_http()
-        return domain
-    if len(allowed) == 1:
-        return allowed[0]
-    raise HTTPException(
-        status_code=422,
-        detail="domain is required for this consumer",
-    )
+    """Resolve a caller-supplied domain, defaulting an empty one."""
+    return _require_write_grant(request, domain, resolve_empty=True)
+
+
+def _require_memory_write(request: Request) -> None:
+    """403 when this consumer may not write memories.
+
+    The grant is the registry ``memory_write`` flag (derived from a
+    conversations write when the key is absent), not an
+    ``allowed_domains`` entry. Adding ``conversations`` would widen reads.
+    """
+    from app.services.request_policy import build_request_context
+
+    client_id = request.headers.get("x-client-id", "gui")
+    if not build_request_context(client_id=client_id).allows_memory_write():
+        raise _restricted_http()
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +471,9 @@ async def sdk_query(req: AgentQueryRequest, request: Request):
         client_id = request.headers.get("x-client-id", "gui")
         _bound_sdk_body(result, client_id)
         _label_miss(result)
+        sources = result.get("sources")
+        rows = sources if isinstance(sources, list) and sources else result.get("results")
+        note_retrieval_rows(client_id, rows)
     return result
 
 
@@ -354,6 +511,7 @@ async def sdk_hallucination(req: HallucinationCheckRequest, request: Request):
     responses={
         200: {"model": SDKMemoryExtractResponse, "description": "Sync result (wait=true or queue disabled)"},
         202: {"model": SDKMemoryExtractAcceptedResponse, "description": "Accepted for async processing"},
+        403: _403,
         422: _422,
         503: _503,
     },
@@ -375,6 +533,9 @@ async def sdk_memory_extract(req: MemoryExtractionRequest, request: Request, wai
     """
     from fastapi.responses import JSONResponse
 
+    # Before extraction or enqueue. A consumer without memory_write stores
+    # nothing and queues nothing.
+    _require_memory_write(request)
     queue = getattr(request.app.state, "processor_queue", None)
 
     if wait or queue is None or not _memory_async_enabled():
@@ -584,7 +745,36 @@ def sdk_health():
         )
     }
     base["internal_llm"] = _internal_llm_snapshot()
+    base["embedding_vector_space"] = _sdk_vector_space()
     return base
+
+
+_VECTOR_SPACE_TOP = ("status", "checked_at", "collections_checked", "sampled", "out_of_space",
+                     "unverifiable", "max_fraction")
+_VECTOR_SPACE_ROW = ("collection", "sampled", "out_of_space", "unverifiable", "fraction",
+                     "median_self_similarity")
+
+
+def _sdk_vector_space() -> dict[str, Any]:
+    """The root /health vector-space verdict, for a sibling deciding whether to
+    post into a collection. Status, timestamps, numbers and collection names:
+    the probe's free-text ``reason`` stays on the root route."""
+    from app.startup.invariants import get_vector_space_snapshot
+
+    try:
+        snap = get_vector_space_snapshot()
+    except Exception as exc:  # noqa: BLE001 — unreadable is reported, not "ok"
+        log_swallowed_error("app.routers.sdk.vector_space", exc)
+        return {"status": "unavailable"}
+    out: dict[str, Any] = {k: snap[k] for k in _VECTOR_SPACE_TOP if k in snap}
+    for key in ("mismatched", "collections"):
+        rows = snap.get(key)
+        if isinstance(rows, list):
+            out[key] = [
+                {k: row[k] for k in _VECTOR_SPACE_ROW if k in row}
+                for row in rows if isinstance(row, dict)
+            ]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -592,32 +782,70 @@ def sdk_health():
 # ---------------------------------------------------------------------------
 
 
-@router.post("/ingest", summary="Ingest Text", responses={403: _403, 422: _422, 503: _503})  # response-model-allowed: dynamic response (shape varies)
-async def sdk_ingest(req: dict, request: Request):
+@router.post(  # response-model-allowed: dynamic response (shape varies)
+    "/ingest",
+    summary="Ingest Text",
+    description=(
+        "Ingest text into a domain the consumer may write. Only cerid-anneal may post permanode_id "
+        "(403 otherwise), and a domain it may write but not read takes only a permanode ingest (422 without one)."
+    ),
+    responses={403: _403, 422: _422, 503: _503},
+)
+async def sdk_ingest(req: SDKIngestRequest, request: Request):
     # A restricted consumer writes only into its own domains, as /ingest/upload
     # already enforced; an unrestricted one keeps the "general" default.
-    domain = _resolve_write_domain(request, req.get("domain") or "") or "general"
+    domain = _resolve_write_domain(request, req.domain or "") or "general"
+    client_id = request.headers.get("x-client-id")
+    if req.permanode_id and client_id != _PERMANODE_CLIENT:
+        raise HTTPException(status_code=403, detail="permanode_id is posted only by cerid-anneal")
+    # A domain this consumer writes but cannot read takes only judged
+    # permanode text, never free text it could not see again.
+    if domain in _write_only_for(request) and not req.permanode_id:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{domain} is write-only for this consumer: post a permanode_id with its decision",
+        )
     # Preserve client-supplied provenance metadata (GA P0.2): external clients
     # pass rich metadata (title / provenance / source_file / …). Keep the
     # legacy `tags` field alongside it rather than overwriting with tags-only.
-    metadata = dict(req.get("metadata") or {})
-    metadata.setdefault("tags", req.get("tags", ""))
+    metadata = dict(req.metadata or {})
+    metadata.pop("permanode_id", None)
+    metadata.pop("source_path", None)
+    metadata.setdefault("tags", "" if req.tags is None else req.tags)
     # The header is the consumer. It wins over a body field of the same name.
-    client_id = request.headers.get("x-client-id")
     if client_id:
         metadata["client_source"] = client_id
     metadata = _stamp_ingest(domain, metadata)
+    permanode_id = None
+    sensitivity = None
+    decision = None
+    reason = None
+    if client_id == _PERMANODE_CLIENT and req.permanode_id:
+        try:
+            permanode_id = require_permanode_id(req.permanode_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        sensitivity = req.sensitivity
+        decision = req.decision
+        reason = req.reason
 
     def _write() -> Any:
         # Idempotency-Key (GA P0.5 D1): a retried ingest with the same key does not
         # double-write. No-op when the header is absent.
-        return _echo_stamps(
-            ingest_content(
-                req.get("content", ""),
-                domain=domain,
-                metadata=metadata,
+        return _hide_unreadable(
+            request,
+            _echo_stamps(
+                ingest_content(
+                    req.content,
+                    domain=domain,
+                    metadata=metadata,
+                    permanode_id=permanode_id,
+                    sensitivity=sensitivity,
+                    decision=decision,
+                    reason=reason,
+                ),
+                metadata,
             ),
-            metadata,
         )
 
     return await idempotent(request, _write)
@@ -628,6 +856,8 @@ async def sdk_ingest_file(req: dict, request: Request):
     # Same write scope as /ingest. An unrestricted consumer's empty domain
     # still means "categorize it".
     domain = _resolve_write_domain(request, req.get("domain") or "")
+    if domain in _write_only_for(request):
+        raise _restricted_http()
     metadata = dict(req.get("metadata") or {})
     client_id = request.headers.get("x-client-id") or ""
     if client_id:
@@ -654,6 +884,67 @@ async def sdk_ingest_file(req: dict, request: Request):
             extra_metadata=stamps or None,
         ),
     )
+
+
+@router.post(  # response-model-allowed: dynamic response (shape varies)
+    "/ingest/document",
+    summary="Ingest Document Bytes",
+    description=(
+        "Parse one uploaded document and store the extracted text under a permanode id. "
+        "Only cerid-anneal may post it. The bytes are not kept and no path is stored. "
+        "An empty extraction stores nothing. Ordinary text is admitted only to general."
+    ),
+    responses={403: _403, 422: _422, 503: _503},
+)
+async def sdk_ingest_document(
+    request: Request,
+    file: UploadFile = File(...),
+    domain: str = Form("general"),
+    permanode_id: str = Form(""),
+    sensitivity: str = Form(""),
+    decision: str = Form(""),
+    reason: str = Form(""),
+    verdict: str = Form(""),
+    title: str = Form(""),
+):
+    from app.routers.upload import MAX_UPLOAD_BYTES
+    from app.services.document_bytes import ingest_document_bytes
+    from app.services.ingestion import require_permanode_id
+
+    client_id = request.headers.get("x-client-id")
+    if client_id != _PERMANODE_CLIENT:
+        raise HTTPException(status_code=403, detail="document bytes are posted only by cerid-anneal")
+    resolved = _resolve_write_domain(request, domain)
+    try:
+        pid = require_permanode_id(permanode_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"File too large. Maximum: {MAX_UPLOAD_BYTES} bytes")
+
+    async def _work() -> Any:
+        try:
+            result = await asyncio.to_thread(
+                ingest_document_bytes,
+                file.filename or "",
+                raw,
+                domain=resolved,
+                permanode_id=pid,
+                sensitivity=sensitivity,
+                decision=decision,
+                reason=reason,
+                verdict=verdict,
+                title=title,
+                client_source=client_id or "",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _hide_unreadable(request, result)
+
+    # Idempotency-Key (GA P0.5 D1): a retried document post with the same key
+    # stores the text once.
+    return await idempotent(request, _work)
 
 
 @router.post(
@@ -692,11 +983,15 @@ async def sdk_ingest_file(req: dict, request: Request):
                 "``errors``; ``accepted`` counts what was actually stored."
             ),
         },
+        403: _403,
         422: {"description": "Malformed request body (schema validation)"},
         503: _503,
     },
 )
 async def sdk_ingest_external(request: ExternalIngestRequest, http_request: Request) -> IngestResult:
+    # ExternalIngestRequest has no domain field. ingest_external always
+    # stores into "general". Refuse before the batch is mapped or written.
+    _require_write_grant(http_request, "general")
     from core.context.identity import get_tenant_id
 
     tenant = get_tenant_id()
@@ -741,6 +1036,12 @@ async def sdk_ingest_webhook(token: str, request: Request) -> dict[str, str]:
     is accepted once. Senders that omit the header — most third-party webhook
     producers — are unaffected; ``idempotent`` runs the work unchanged.
     """
+    # No consumer domain gate. The path token (and an optional HMAC on the
+    # source) is the credential. This route does not read X-Client-ID, so
+    # there is no consumer whose grant could be enforced. The payload is
+    # queued for the source the token names; which domain that source
+    # writes is the drain's choice, not a header a third-party sender
+    # does not present.
     return await idempotent(request, lambda: _sdk_ingest_webhook_impl(token, request))
 
 
@@ -907,6 +1208,7 @@ async def _sdk_ingest_webhook_impl(token: str, request: Request) -> dict[str, st
             ),
         },
         201: {"description": "Transcribed and stored as a new artifact"},
+        403: _403,
         422: {"description": "Invalid audio payload"},
         500: {"description": "Transcription pipeline failure"},
         501: {"description": "Whisper runtime deps not installed"},
@@ -930,6 +1232,9 @@ async def sdk_ingest_voice_note(request: Request, response: Response) -> dict:
     first transcript instead of re-running transcription and creating a
     duplicate artifact.
     """
+    # The transcript is stored in the hard-coded domain "general".
+    # Refuse before transcription and before ingest.
+    _require_write_grant(request, "general")
     result = await idempotent(request, lambda: _sdk_ingest_voice_note_impl(request))
     response.status_code = _voice_note_status_code(result.get("status"))
     return result
@@ -1154,7 +1459,9 @@ async def sdk_search(req: SDKSearchRequest, request: Request):
     }
     if isinstance(result, dict) and result.get("retrieval_reason"):
         body["retrieval_reason"] = result["retrieval_reason"]
-    return _label_miss(body)
+    labelled = _label_miss(body)
+    note_retrieval_rows(client_id, labelled.get("results"), fallback_domain=req.domain)
+    return labelled
 
 
 @router.get("/plugins", summary="List Plugins", response_model=SdkPluginsResponse)
@@ -1176,7 +1483,8 @@ async def sdk_memory_recall(req: SDKMemoryRecallRequest, request: Request):
     from core.agents.guarded_retrieval import guarded_recall_memories
     from core.agents.request_context import ConsumerScopeRestricted
 
-    ctx = build_request_context(client_id=request.headers.get("x-client-id", "gui"))
+    client_id = request.headers.get("x-client-id", "gui")
+    ctx = build_request_context(client_id=client_id)
     try:
         results = await guarded_recall_memories(
             request_context=ctx,
@@ -1196,13 +1504,124 @@ async def sdk_memory_recall(req: SDKMemoryRecallRequest, request: Request):
         for r in (results or [])
         if r.get("adjusted_score", r.get("score", 0)) >= req.min_score
     ]
+    # These rows are read from the conversations collection and carry no domain of their own.
+    note_retrieval_rows(client_id, filtered, fallback_domain="conversations")
     return SDKMemoryRecallResponse(memories=filtered, total=len(filtered))
+
+
+def _upload_rewrites_to_general(domain: str) -> bool:
+    """``upload_file_endpoint`` keeps a domain only when it is in ``config.DOMAINS``."""
+    return not domain or domain not in config.DOMAINS
+
+
+def _ingest_file_keeps_domain(domain: str) -> bool:
+    """True when ``/sdk/v1/ingest/file`` would store this domain, not general."""
+    return bool(domain) and accepted_file_domain(domain) == domain and config.corpus_domain(domain)
+
+
+def _upload_general_refusal(domain: str) -> HTTPException:
+    """A restricted upload must not be filed in general, outside its grant."""
+    return HTTPException(
+        status_code=422,
+        detail=(
+            f"domain {domain!r} would be stored as general by /sdk/v1/ingest/upload; "
+            "use /sdk/v1/ingest/file"
+        ),
+    )
+
+
+async def _spool_granted_upload(
+    file: UploadFile,
+    domain: str,
+    *,
+    tags: str,
+    sub_category: str,
+    categorize_mode: str,
+    client_id: str,
+) -> Any:
+    """Store an upload whose domain ``upload_file_endpoint`` would rewrite.
+
+    That function has no parameter that keeps a domain outside
+    ``config.DOMAINS``. ``ingest_file`` — the call ``/sdk/v1/ingest/file``
+    uses — keeps a domain ``accepted_file_domain`` already knows, and it
+    only reads a path inside the archive root. The spool is removed after
+    the call; scanners skip the dot directory.
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from app.parsers.magic_bytes import validate_magic_bytes
+    from app.routers.upload import MAX_UPLOAD_BYTES
+    from config.features import check_feature
+
+    # Same tier gate the upload endpoint applies. The byte checks match it
+    # too: this path never calls that function, because the call would
+    # replace ``domain`` with general.
+    check_feature("file_upload_gui")
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename provided")
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in config.SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported file type: '{suffix}'. "
+                f"Supported: {sorted(config.SUPPORTED_EXTENSIONS)}"
+            ),
+        )
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File too large: {file.size} bytes. Maximum: {MAX_UPLOAD_BYTES} bytes (50 MB)",
+        )
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File too large. Maximum: {MAX_UPLOAD_BYTES} bytes (50 MB)",
+        )
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Empty file")
+    validate_magic_bytes(suffix, content, filename=file.filename)
+
+    archive = Path(config.ARCHIVE_PATH)
+    staging = archive / ".sdk-ingest-upload"
+    try:
+        staging.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _upload_general_refusal(domain) from exc
+
+    dest_dir = Path(tempfile.mkdtemp(prefix="sdk_", dir=staging))
+    dest = dest_dir / Path(file.filename).name
+    try:
+        dest.write_bytes(content)
+        # An explicit domain did not run the categorizer. Reporting the
+        # default smart mode would say that it had.
+        return await ingest_file(
+            str(dest),
+            domain=domain,
+            sub_category=sub_category,
+            tags=tags,
+            categorize_mode=categorize_mode or "manual",
+            client_source=client_id or "upload",
+        )
+    finally:
+        try:
+            shutil.rmtree(dest_dir)
+        except OSError as exc:
+            log_swallowed_error(
+                "app.routers.sdk.ingest_upload_spool",
+                exc,
+                context={"path": str(dest_dir)},
+            )
 
 
 @router.post(  # response-model-allowed: dynamic response (shape varies; same as /ingest)
     "/ingest/upload",
     summary="Ingest Upload",
-    description="Multipart file ingest under /sdk/v1. Restricted consumers must name an allowed domain.",
+    description="Multipart file ingest under /sdk/v1. Restricted consumers must name an allowed domain, "
+    "and may not upload into a domain they can write but not read.",
     responses={403: _403, 422: _422, 503: _503},
 )
 async def sdk_ingest_upload(
@@ -1216,6 +1635,28 @@ async def sdk_ingest_upload(
     from app.routers.upload import upload_file_endpoint
 
     resolved = _resolve_write_domain(request, domain)
+    # A file carries no permanode decision, so a write-only domain refuses it.
+    if resolved in _write_only_for(request):
+        raise _restricted_http()
+    # Operational domains (trading, anneal_*, boardroom_*) are absent from
+    # config.DOMAINS, so upload_file_endpoint would file a granted upload
+    # in general. A restricted consumer takes the ingest_file path instead.
+    # An unrestricted consumer (gui) keeps today's upload behaviour.
+    if _writable_domains(request) is not None and _upload_rewrites_to_general(resolved):
+        if not _ingest_file_keeps_domain(resolved):
+            raise _upload_general_refusal(resolved)
+
+        async def _kept() -> Any:
+            return await _spool_granted_upload(
+                file,
+                resolved,
+                tags=tags,
+                sub_category=sub_category,
+                categorize_mode=categorize_mode,
+                client_id=request.headers.get("x-client-id") or "",
+            )
+
+        return await idempotent(request, _kept)
 
     async def _work():
         return await upload_file_endpoint(
@@ -1233,20 +1674,31 @@ async def sdk_ingest_upload(
     "/artifacts/{artifact_id}",
     response_model=SDKDeleteArtifactResponse,
     summary="Delete Artifact",
-    description="Hard-delete one artifact if its domain is on the consumer allow-list.",
+    description=(
+        "Hard-delete one artifact if the consumer may write its domain. In a domain the consumer may write "
+        "but not read, only an artifact no other consumer has written."
+    ),
     responses={403: _403, 404: {"description": "Artifact not found"}, 422: _422, 503: _503},
 )
 async def sdk_delete_artifact(artifact_id: str, request: Request):
-    from app.db.neo4j.artifacts import get_artifact
+    from app.db.neo4j.artifacts import claim_removal, get_artifact
     from app.deps import get_neo4j
     from app.services.forget.engine import purge_artifact
 
     art = await asyncio.to_thread(get_artifact, get_neo4j(), artifact_id)
     if not art:
         raise HTTPException(status_code=404, detail="Artifact not found")
-    _ensure_domain_allowed(request, art.get("domain") or "")
+    _require_removal_grant(request, art)
+    sole_writer = (art.get("domain") or "") in _write_only_for(request)
 
     async def _work():
+        # The writers check above read the node; another consumer's identical
+        # text may have landed since. The claim re-checks and marks in one
+        # statement, and a claimed node takes no new writer.
+        if sole_writer:
+            client_id = request.headers.get("x-client-id") or ""
+            if not await asyncio.to_thread(claim_removal, get_neo4j(), artifact_id, client_id):
+                raise _restricted_http()
         done = await asyncio.to_thread(purge_artifact, artifact_id, requested_by="sdk")
         if not done:
             raise HTTPException(
@@ -1263,6 +1715,54 @@ async def sdk_delete_artifact(artifact_id: str, request: Request):
         )
 
     return await idempotent(request, _work)
+
+
+@router.post(
+    "/artifacts/{artifact_id}/reference",
+    response_model=SDKReferenceResponse,
+    summary="Cite a reference as gone",
+    description=(
+        "Record that the Steward claim for this artifact is no longer current. "
+        "Sets reference_state, claim_id, and cited_at. Does not delete chunks "
+        "and does not forget the artifact. The caller is cerid-anneal, and the "
+        "artifact must be in a domain it may write and hold a permanode id."
+    ),
+    responses={
+        403: _403,
+        404: {"description": "Artifact not found"},
+        409: {"description": "The artifact holds no permanode id"},
+        422: _422,
+        503: _503,
+    },
+)
+async def sdk_cite_reference(artifact_id: str, req: SDKReferenceRequest, request: Request):
+    from app.db.neo4j import get_artifact_citation
+    from app.deps import get_neo4j
+
+    if request.headers.get("x-client-id") != _PERMANODE_CLIENT:
+        raise HTTPException(status_code=403, detail="reference citation is cerid-anneal")
+    target = await asyncio.to_thread(get_artifact_citation, get_neo4j(), artifact_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    # The id alone would let the caller mark any artifact gone, in any domain.
+    _require_write_grant(request, str(target.get("domain") or ""))
+    if not target.get("permanode_id"):
+        raise HTTPException(status_code=409, detail="The artifact holds no permanode id")
+
+    def _write() -> dict[str, str]:
+        try:
+            return cite_reference(
+                artifact_id,
+                reference_state=req.reference_state,
+                claim_id=req.claim_id,
+                cited_at=req.cited_at,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="Artifact not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return await idempotent(request, _write)
 
 
 _409_TOKEN = {"description": "The confirm token is unknown, expired, already used or issued to another consumer"}
@@ -1291,8 +1791,8 @@ def _require_admin_to_forget(request: Request) -> None:
 
 def _ensure_may_forget(request: Request, subjects: list[Any]) -> None:
     """A consumer limited to some domains may forget documents and passages in
-    the domains it may write, and nothing else: memories and conversations
-    carry no domain to check."""
+    the domains it may write, and in a write-only domain only what it alone wrote.
+    Memories and conversations carry no domain to check."""
     from app.db.neo4j.artifacts import get_artifact
     from app.deps import get_neo4j
     from core.retrieval.chunk_ids import chunk_artifact_id
@@ -1308,8 +1808,39 @@ def _ensure_may_forget(request: Request, subjects: list[Any]) -> None:
         art = get_artifact(driver, artifact_id) if artifact_id else None
         if not art:
             raise HTTPException(status_code=404, detail=f"Not found: {subject.kind} {subject.id}")
-        if (art.get("domain") or "") not in allowed:
+        _require_removal_grant(request, art)
+
+
+def _claim_permanent_removals(request: Request, subjects: list[Any], mode: str) -> None:
+    """Before a permanent forget, claim each artifact in a write-only domain for
+    this consumer, as the delete route does. All or none: a refused claim
+    releases the ones already made."""
+    from app.db.neo4j.artifacts import claim_removal, get_artifact, release_removal
+    from app.deps import get_neo4j
+    from core.retrieval.chunk_ids import chunk_artifact_id
+
+    if mode != "permanent":
+        return
+    write_only = _write_only_for(request)
+    if not write_only:
+        return
+    client_id = request.headers.get("x-client-id") or ""
+    driver = get_neo4j()
+    claimed: list[str] = []
+    for subject in subjects:
+        if subject.kind not in ("artifact", "chunk"):
+            continue
+        artifact_id = subject.id if subject.kind == "artifact" else chunk_artifact_id(subject.id)
+        if not artifact_id:
+            continue
+        art = get_artifact(driver, artifact_id)
+        if not art or (art.get("domain") or "") not in write_only or artifact_id in claimed:
+            continue
+        if not claim_removal(driver, artifact_id, client_id):
+            for done in claimed:
+                release_removal(driver, done, client_id)
             raise _restricted_http()
+        claimed.append(artifact_id)
 
 
 @router.post(
@@ -1319,7 +1850,8 @@ def _ensure_may_forget(request: Request, subjects: list[Any]) -> None:
     description=(
         "Show what forgetting the subjects would remove and issue a single-use confirm token for exactly that "
         "set and mode, valid 15 minutes. Nothing is changed. A consumer limited to some domains may forget "
-        "only documents and passages in the domains it may write. In multi-user mode only an admin may forget."
+        "only documents and passages in the domains it may write, and in a domain it may write but not read, "
+        "only what no other consumer has written. In multi-user mode only an admin may forget."
     ),
     responses={403: _403, 404: {"description": "A subject was not found"}, 422: _422, 503: _503},
 )
@@ -1363,6 +1895,7 @@ async def sdk_forget_execute(req: SDKForgetExecuteRequest, request: Request):
             result = await asyncio.to_thread(
                 confirm.execute, get_redis(), req.confirm_token, _forget_caller(request), requested_by="sdk",
                 user_id=_forget_user(request),
+                may_execute=lambda subjects, mode: _claim_permanent_removals(request, subjects, mode),
             )
         except confirm.ConfirmTokenError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -15,11 +15,13 @@ def test_reset_private_mode_sets_explicit_zero() -> None:
     src = (Path(__file__).resolve().parents[1] / "app/routers/settings.py").read_text(
         encoding="utf-8",
     )
-    # The reset handler should set "0" not only delete
-    assert 'redis.set(_PRIVATE_MODE_KEY, "0")' in src or "redis.set(_PRIVATE_MODE_KEY, '0')" in src
-    assert "redis.delete(_PRIVATE_MODE_KEY)" not in src.split("async def reset_private_mode")[1].split(
-        "async def ",
-    )[0]
+    # The level key is per caller (level_key(): the user's key in multi-user
+    # mode, the global key otherwise). The reset handler sets "0" on it and
+    # never deletes it.
+    reset_src = src.split("async def reset_private_mode")[1].split("async def ")[0]
+    assert 'redis.set(level_key(), "0")' in reset_src or "redis.set(level_key(), '0')" in reset_src
+    assert "redis.delete(level_key())" not in reset_src
+    assert "redis.delete(_PRIVATE_MODE_KEY)" not in reset_src
 
 
 def test_fallback_result_includes_claim() -> None:

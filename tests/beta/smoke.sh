@@ -90,10 +90,12 @@ assert_http_status "$BETA_GUI_URL" "200" "S-06" "Frontend reachable" || FAILED=1
 # S-07: Collections endpoint
 assert_json_exists "${MCP_BASE}/collections" '.total' "S-07" "Collections endpoint" || FAILED=1
 
-# S-08: validate-env.sh --quick — probes the live stack's containers, so it
-# says nothing about any other target.
-if [[ "$BETA_TARGET" != "live" ]]; then
-  _skip "S-08" "validate-env.sh --quick" "validate-env.sh probes the live stack (BETA_TARGET=${BETA_TARGET})"
+# S-08: validate-env.sh --quick probes the live stack by its own container
+# names. Run it only when the resolver was left on that stack. Any override
+# (BETA_ON_LIVE_STACK=0) means the rest of the harness is aimed elsewhere, and
+# this script would still reach the personal stack.
+if [[ "${BETA_ON_LIVE_STACK:-0}" != "1" ]]; then
+  _skip "S-08" "validate-env.sh --quick" "validate-env.sh probes the live stack (BETA_ON_LIVE_STACK=${BETA_ON_LIVE_STACK:-0})"
 elif [[ -f "${SCRIPT_DIR}/../../scripts/validate-env.sh" ]]; then
   assert_command "cd \"${SCRIPT_DIR}/../..\" && bash scripts/validate-env.sh --quick" "0" "S-08" "validate-env.sh --quick" || FAILED=1
 else
@@ -106,7 +108,11 @@ fi
 # old dead-upstream 502. -k: Caddy's `local_certs` self-signed cert on the
 # public site; -H: clears the gateway's SSO forward_auth like a programmatic
 # client would (sso.py's X-API-Key bypass), so the request reaches routing.
-if [[ "$(docker inspect -f '{{.State.Running}}' cerid-gateway 2>/dev/null)" == "true" ]]; then
+# cerid-gateway and 127.0.0.1:443 are the personal stack's own names, with no
+# override of their own, so this runs only when the resolver was left on it.
+if [[ "${BETA_ON_LIVE_STACK:-0}" != "1" ]]; then
+  _skip "S-09" "Bifrost route removed (404)" "gateway is the live stack's (BETA_ON_LIVE_STACK=${BETA_ON_LIVE_STACK:-0})"
+elif [[ "$(docker inspect -f '{{.State.Running}}' cerid-gateway 2>/dev/null)" == "true" ]]; then
   assert_http_status "https://127.0.0.1:443/api/bifrost/x" "404" "S-09" "Bifrost route removed (404)" \
     -k -H "X-API-Key: ${CERID_API_KEY:-}" || FAILED=1
 else

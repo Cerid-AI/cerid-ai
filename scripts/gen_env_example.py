@@ -56,6 +56,8 @@ _THIRD_PARTY_ALLOWLIST = frozenset({
     "SENTRY_DSN_MCP",
     "SENTRY_DSN",
     "HF_TOKEN",
+    # Selects the embedder; read by core/utils/embeddings.py without a default.
+    "EMBEDDINGS_PROVIDER",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -182,6 +184,22 @@ INDIRECT_READ_VARS: list[tuple[str, str]] = [
 ]
 
 
+# Values the EXAMPLE file shows that differ from the runtime default. Runtime
+# defaults stay as settings.py declares them (changing EMBEDDING_MODEL for an
+# install with no .env would silently switch vector space and corrupt an
+# existing corpus); this table only changes what `cp .env.example .env` gives a
+# new install: the embedder the MLX host actually serves. The live mismatch
+# check is core/utils/embeddings.py _same_vector_space; the static guard over
+# this file is src/mcp/tests/test_env_example_inference_models.py.
+EXAMPLE_OVERRIDES: dict[str, str] = {
+    "EMBEDDINGS_PROVIDER": "quenchforge",
+    "QUENCHFORGE_EMBED_MODEL": "nomic-embed-text-v1.5",
+    # Same vector space as QUENCHFORGE_EMBED_MODEL, so the in-process ONNX
+    # fallback is allowed to serve if the model server stalls.
+    "EMBEDDING_MODEL": "nomic-ai/nomic-embed-text-v1.5",
+}
+
+
 def collect_env_vars(sources: "list[tuple[str, str]]") -> list[tuple[str, str | None]]:
     """The AST-discovered entries plus the registry-read switches, sorted.
 
@@ -190,6 +208,7 @@ def collect_env_vars(sources: "list[tuple[str, str]]") -> list[tuple[str, str | 
     """
     merged: dict[str, str | None] = dict(INDIRECT_READ_VARS)
     merged.update(extract_env_vars(sources))
+    merged.update(EXAMPLE_OVERRIDES)
     return sorted(merged.items())
 
 
@@ -215,6 +234,12 @@ COMPOSE_VARS: list[tuple[str, str]] = [
     ("CERID_PORT_NEO4J_BOLT", "7687"),
     ("CERID_PORT_CHROMA", "8001"),
     ("CERID_PORT_REDIS", "6379"),
+    ("CERID_PORT_REDIS_EXPORTER", "9121"),
+    # rspamd controller /metrics. The scan port 11333 is not published.
+    ("CERID_PORT_RSPAMD_CONTROLLER", "11334"),
+    ("CERID_RSPAMD_CONTROLLER_PASSWORD", ""),
+    # SearXNG /metrics. Empty leaves the endpoint off.
+    ("SEARXNG_OPEN_METRICS", ""),
     # Read by docker-compose.yml into the cerid-web container, never by
     # Python, so the AST walk cannot see it — yet RUNBOOK_PRODUCTION.md tells
     # operators to set it in THIS file. Absent until 2026-09-01.
@@ -230,20 +255,42 @@ COMPOSE_VARS: list[tuple[str, str]] = [
 # an operator reading .env.example cannot otherwise know that
 # CERID_ENVIRONMENT_PROFILE takes exactly three words.
 VAR_COMMENTS: dict[str, tuple[str, ...]] = {
+    "EMBEDDINGS_PROVIDER": (
+        "quenchforge = embed on the MLX/Quenchforge host (QUENCHFORGE_EMBED_MODEL).",
+        "Unset keeps the runtime default embedder.",
+    ),
+    "EMBEDDING_MODEL": (
+        "Fallback-only ONNX model when EMBEDDINGS_PROVIDER=quenchforge: it must be",
+        "the same vector space as QUENCHFORGE_EMBED_MODEL (nomic-embed-text-v1.5).",
+        "Any other value is refused as a fallback, and switching embedder on an",
+        "existing corpus means re-embedding it. With no .env the runtime default is",
+        "Snowflake/snowflake-arctic-embed-m-v1.5.",
+    ),
+    "QUENCHFORGE_EMBED_MODEL": (
+        "The embedder the MLX host serves (stacks/mlx-inference/catalogs, embed tier).",
+    ),
+    "OLLAMA_DEFAULT_MODEL": (
+        "Default chat model. Every MLX catalog aliases it onto its small tier.",
+    ),
     "CERID_PORTAL_PASSWORD": (
-        "Sign-in password for the web port (3000) and the gateway. Empty = no",
-        "sign-in: any process on this machine can use the API through port 3000.",
+        "Sign-in password for the web port (3000) and the gateway. Empty on a",
+        "loopback install: the GUI at http://localhost:3000 still works, because",
+        "it is given a session cookie. A bare request to :3000/api/mcp/* gets 401;",
+        "scripts must send X-API-Key. Another machine needs this password.",
         "start-cerid.sh refuses to bind off loopback without it.",
         "Generate one with: openssl rand -hex 24",
     ),
     "CERID_PORTAL_TITLE": (
         "Name shown on the sign-in page. Empty = Cerid.",
     ),
-    "CERID_INBOX_CLOUD_FALLBACK": (
-        "When a local model call fails on an inbox stage, re-send the mail body",
-        "to OpenRouter the way other stages do. Default false: the failure is the",
-        "stage's outcome and the thread is held for review.",
-        "ALLOW_CLOUD_EGRESS_WHEN_LOCAL=false wins over this.",
+    "VITE_SENTRY_DSN_WEB": (
+        "Browser Sentry DSN for the cerid-ai-web project. Placeholder only.",
+        "docker-compose passes this into cerid-web, and docker-entrypoint.sh",
+        "writes it to window.__ENV__ at container start. Restart cerid-web",
+        "after a change; no image rebuild. When this is empty, a production",
+        "build posts browser errors to POST /api/mcp/client-errors (message,",
+        "name, truncated stack, url path, release, timestamp). The API logs",
+        "that record at warning. nginx injects the API key on that proxy path.",
     ),
     "CERID_RSPAMD_URL": (
         "Inbox spam scan (Pro triage). Empty = off. In the stack the scanner is",
@@ -276,7 +323,24 @@ VAR_COMMENTS: dict[str, tuple[str, ...]] = {
     "CERID_RSPAMD_PASSWORD": (
         "Sent as the Password header on the rspamd /checkv2 scan when the local",
         "scanner's controller has one set. Empty = no header. Only used while",
-        "CERID_RSPAMD_URL names the loopback scanner.",
+        "CERID_RSPAMD_URL names the loopback scanner. Not",
+        "CERID_RSPAMD_CONTROLLER_PASSWORD: the scan worker does not read it.",
+    ),
+    "CERID_PORT_RSPAMD_CONTROLLER": (
+        "Host loopback port for the rspamd controller /metrics endpoint.",
+        "The scan port 11333 stays unpublished.",
+    ),
+    "CERID_RSPAMD_CONTROLLER_PASSWORD": (
+        "Password header for the rspamd controller on 11334. One password",
+        "covers /metrics and privileged controller commands. Empty leaves",
+        "the image placeholder, which is refused for a host scrape of the",
+        "published port. Generate with: openssl rand -hex 32",
+    ),
+    "SEARXNG_OPEN_METRICS": (
+        "Password for SearXNG /metrics. HTTP basic auth; the username is ignored.",
+        "Empty or unset leaves open_metrics empty, so /metrics stays off.",
+        "Applied to a copy of settings.yml inside the container, never to the",
+        "bind mount. Generate with: openssl rand -hex 32",
     ),
     "CERID_INBOX_REVIEW_REDACT": (
         "Comma-separated, case-insensitive substrings. scripts/inbox_review.py",

@@ -42,7 +42,7 @@ const settings: ServerSettings = {
   sync_backend: "",
   machine_id: "test",
   version: "1.0.0",
-  sensitive_domain_retrieval: false,
+ 
 }
 
 const props: SettingsCategoryPageProps = {

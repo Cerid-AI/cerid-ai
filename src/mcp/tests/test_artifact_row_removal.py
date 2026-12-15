@@ -41,6 +41,18 @@ C = "c" * 64
 MEMORY = "m" * 36
 
 
+@pytest.fixture(autouse=True)
+def _pinned_serving_embedder(monkeypatch):
+    """Chunk writes are refused unless nomic serves; the code default is not nomic."""
+    import config as _config
+    from core.utils import embeddings as _emb
+
+    monkeypatch.setattr(_config, "EMBEDDING_MODEL", "nomic-ai/nomic-embed-text-v1.5")
+    _emb._reset_serving_version_cache_for_testing()
+    yield
+    _emb._reset_serving_version_cache_for_testing()
+
+
 class _WordEmbedding(chromadb.EmbeddingFunction):
     """Deterministic bag-of-words vectors; no model download."""
 

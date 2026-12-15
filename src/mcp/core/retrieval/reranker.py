@@ -21,7 +21,7 @@ from tokenizers import Tokenizer
 import config
 from core.utils.cpu import onnx_intra_op_threads
 from core.utils.hf_cache import resolve_hf_file
-from core.utils.onnx_providers import resolve_providers
+from core.utils.onnx_providers import session_providers
 
 logger = logging.getLogger("ai-companion.reranker")
 
@@ -58,7 +58,7 @@ def _load_model() -> tuple[ort.InferenceSession, Tokenizer]:
         _session = ort.InferenceSession(
             model_path,
             sess_options=sess_opts,
-            providers=resolve_providers(config.ONNX_EXECUTION_PROVIDERS),
+            providers=session_providers(config.ONNX_EXECUTION_PROVIDERS),
         )
         _tokenizer = Tokenizer.from_file(tok_path)
         # RERANK_MAX_LENGTH governs ONLY this in-process ONNX tokenizer — it
@@ -180,9 +180,32 @@ def is_loading() -> bool:
     return _lock.locked() and _session is None
 
 
+def _blend_cross_encoder(query: str, rows: list[dict[str, Any]]) -> None:
+    """Write ``0.4 x cross-encoder + 0.6 x relevance`` onto ``rows``, in place."""
+    documents = [r["content"] for r in rows]
+    t0 = time.perf_counter()
+    ce_scores = _score_pairs(query, documents)
+    _record_latency((time.perf_counter() - t0) * 1000)
+    for result, ce_score in zip(rows, ce_scores):
+        original = result["relevance"]
+        result["rerank_score"] = round(float(ce_score), 4)
+        blended = (
+            config.RERANK_CE_WEIGHT * ce_score
+            + config.RERANK_ORIGINAL_WEIGHT * original
+        )
+        # Personal-first policy (Slice 7.2): down-weight knowledge-pack chunks
+        # AFTER the blend so the multiplier is a stable knob, not entangled with
+        # model scores. pack_id is "" for personal/KB chunks (no effect).
+        if result.get("pack_id"):
+            blended *= config.PACK_RELEVANCE_WEIGHT
+        result["relevance"] = round(blended, 4)
+
+
 def rerank(
     query: str,
     results: list[dict[str, Any]],
+    *,
+    score_single: bool = False,
 ) -> list[dict[str, Any]]:
     """Rerank retrieval results using cross-encoder scores.
 
@@ -191,6 +214,13 @@ def rerank(
     original hybrid-search relevance, and returns the full list
     re-sorted by the blended score.
 
+    A one-row batch has nothing to reorder, so the default leaves it
+    alone: a lone KB hit must not be dropped for a low cross-encoder
+    score. ``score_single`` still writes the blend. External relevance
+    is a source constant until that happens — one Open Exchange Rates
+    row at confidence 0.9 otherwise stays ``0.9 x 0.6 = 0.54`` for
+    every query.
+
     Cascade pre-filter (``ENABLE_CASCADE_RERANK``):
         When enabled, candidates whose original hybrid-search relevance is
         below ``CASCADE_RERANK_PRE_THRESHOLD`` are appended at the end
@@ -198,6 +228,8 @@ def rerank(
         the hybrid-search distribution is long-tailed. Off by default.
     """
     if len(results) <= 1:
+        if score_single and results:
+            _blend_cross_encoder(query, results)
         return results
 
     candidates = results[: config.QUERY_RERANK_CANDIDATES]
@@ -218,24 +250,7 @@ def rerank(
             return candidates + remainder
         candidates = high_signal
 
-    documents = [r["content"] for r in candidates]
-    t0 = time.perf_counter()
-    ce_scores = _score_pairs(query, documents)
-    _record_latency((time.perf_counter() - t0) * 1000)
-
-    for result, ce_score in zip(candidates, ce_scores):
-        original = result["relevance"]
-        result["rerank_score"] = round(float(ce_score), 4)
-        blended = (
-            config.RERANK_CE_WEIGHT * ce_score
-            + config.RERANK_ORIGINAL_WEIGHT * original
-        )
-        # Personal-first policy (Slice 7.2): down-weight knowledge-pack chunks
-        # AFTER the blend so the multiplier is a stable knob, not entangled with
-        # model scores. pack_id is "" for personal/KB chunks (no effect).
-        if result.get("pack_id"):
-            blended *= config.PACK_RELEVANCE_WEIGHT
-        result["relevance"] = round(blended, 4)
+    _blend_cross_encoder(query, candidates)
 
     candidates.sort(key=lambda x: x["relevance"], reverse=True)
     # Rows the cross-encoder did not score (past QUERY_RERANK_CANDIDATES, or

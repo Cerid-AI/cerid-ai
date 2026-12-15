@@ -17,11 +17,17 @@ vi.mock("@/hooks/use-communities", () => ({
   useCommunity: vi.fn(),
 }))
 
+vi.mock("@/lib/api/knowledge-stats", () => ({
+  fetchKnowledgeStats: vi.fn(),
+}))
+
 import { useCommunities, useCommunity } from "@/hooks/use-communities"
+import { fetchKnowledgeStats } from "@/lib/api/knowledge-stats"
 import { GraphExplorer } from "@/components/kb/graph-explorer"
 
 const mockUseCommunities = useCommunities as ReturnType<typeof vi.fn>
 const mockUseCommunity = useCommunity as ReturnType<typeof vi.fn>
+const mockFetchKnowledgeStats = fetchKnowledgeStats as ReturnType<typeof vi.fn>
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -67,6 +73,7 @@ function createWrapper() {
 
 beforeEach(() => {
   vi.restoreAllMocks()
+  mockFetchKnowledgeStats.mockResolvedValue({ nodes: { artifacts: 0 } })
   // Default: no detail loaded
   mockUseCommunity.mockReturnValue({
     data: undefined,
@@ -113,10 +120,10 @@ describe("GraphExplorer — error state", () => {
 // ---------------------------------------------------------------------------
 
 describe("GraphExplorer — empty state", () => {
-  it("renders empty state when no communities", () => {
+  it("renders empty state when no communities", async () => {
     mockUseCommunities.mockReturnValue({ data: [], isLoading: false, isError: false })
     render(<GraphExplorer />, { wrapper: createWrapper() })
-    expect(screen.getByText("No communities yet")).toBeTruthy()
+    expect(await screen.findByText("Nothing ingested yet")).toBeTruthy()
   })
 })
 

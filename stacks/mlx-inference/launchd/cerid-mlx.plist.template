@@ -29,6 +29,21 @@
     <string>{{ALLOW}}</string>
     <key>CERID_MLX_PORT</key>
     <string>{{PORT}}</string>
+    <!-- MLX's memory budget in GiB; serve.py holds each to what the device allows. -->
+    <key>CERID_MLX_MEMORY_LIMIT_GB</key>
+    <string>150</string>
+    <key>CERID_MLX_CACHE_LIMIT_GB</key>
+    <string>8</string>
+    <key>CERID_MLX_WIRED_LIMIT_GB</key>
+    <string>110</string>
+    <!-- Swap-out rate, GiB a minute, that refuses a heavy load and unloads an idle one; 0 is off. -->
+    <key>CERID_MLX_SWAPOUT_MAX_GB_PER_MIN</key>
+    <string>1</string>
+    <!-- Host memory (free + inactive) a heavy load must leave after its weights. 2026-11-11: at the default 24 the
+         check passed at 07:25 and the server was killed by jetsam mid-load, because an 80 GB image model, GPU renders
+         and test suites kept growing through a two-minute load. 48 leaves room for that growth. -->
+    <key>CERID_MLX_HEAVY_HOST_RESERVE_GB</key>
+    <string>48</string>
   </dict>
 </dict>
 </plist>

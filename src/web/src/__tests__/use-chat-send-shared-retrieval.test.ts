@@ -127,6 +127,18 @@ describe("useChatSend: retrieval shared with the panel", () => {
 })
 
 describe("useChatSend: its own request, when it has to make one", () => {
+  it("sends the panel context sources", async () => {
+    mockQueryKB.mockResolvedValue({ results: [] })
+    const contextSources = { kb: true, memory: false, external: false }
+    const opts = makeOptions({ contextSources })
+    const { result } = renderHook(() => useChatSend(opts))
+
+    await send(result, "what changed in the cutover?")
+
+    expect(mockQueryKB).toHaveBeenCalled()
+    expect(mockQueryKB.mock.calls[0][4].contextSources).toEqual(contextSources)
+  })
+
   it("cancels a request that outran the wait", async () => {
     let signal: AbortSignal | undefined
     mockQueryKB.mockImplementation((_q, _d, _k, _m, o: { signal: AbortSignal }) => {

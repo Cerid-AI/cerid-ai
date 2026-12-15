@@ -203,7 +203,7 @@ CERID_ENABLED_PLUGINS=        # Comma-separated plugin IDs to auto-enable
 
 API key auth is **opt-in**. When `CERID_API_KEY` is set in `.env`, all non-exempt endpoints require the key via `X-API-Key` header. When unset, all requests pass through.
 
-**Exempt paths:** `/health`, `/`, `/docs`, `/openapi.json`, `/redoc`, `/mcp/*`
+**Exempt paths:** `/health/ping`, `/health/live`, `/`. On a loopback bind only: `/health`, `/docs`, `/openapi.json`, `/redoc`, `/mcp/*` (these require the key on a LAN bind).
 
 **LAN exposure:** by default services bind to `127.0.0.1`. To reach the service
 from another machine on the network, set `CERID_LAN_MODE=true` — the start
@@ -380,8 +380,11 @@ header, which the proxy forwards with its port.
 The proxy adds the key only for a caller the sign-in service (`cerid-sso`)
 accepts: one with a session cookie from `/__auth/login`, or one that sends
 `X-API-Key` itself. Anyone else gets `401`; if the service does not answer,
-`503`. With `CERID_PORTAL_PASSWORD` unset the service accepts everyone, which
-`start-cerid.sh` allows on a loopback bind only. The proxy forwards for
+`503`. With `CERID_PORTAL_PASSWORD` unset the gateway still accepts everyone,
+but port 3000 does not. The GUI on localhost, `127.0.0.1` or `[::1]` is given
+a `cerid_portal_local` cookie; a bare request gets `401`, and a script must
+send the key itself. `start-cerid.sh` allows that only on a loopback bind.
+The proxy forwards for
 `localhost`, `127.0.0.1`, `[::1]`, `cerid-web` and `CERID_HOST`, and gives an
 API call under any other `Host` a `421`; static files are served under any
 name. The sign-in script is `stacks/sso/sso.py`.
@@ -649,6 +652,61 @@ Requesting sync encryption without a usable key is refused at startup: when
 `CERID_ENCRYPT_SYNC` is on, or `CERID_ENCRYPTION_KEY` is set to something
 Fernet cannot load, the process raises `ConfigError` and exits rather than
 writing cleartext while reporting encryption as enabled.
+
+#### Fresh installs and installs with no key
+
+`scripts/setup.sh` and the setup wizard (`POST /setup/configure`) generate a
+Fernet key into `.env` when `CERID_ENCRYPTION_KEY` is absent or empty. They
+never overwrite, rotate or reformat an existing non-empty value, and a second
+run changes nothing. The wizard writes the file only; the key takes effect at
+the next restart. Running the wizard's configure on an install with no key
+writes a new key to `.env` that takes effect at the next restart, and that key
+must be backed up because losing it makes encrypted values unreadable. (`.env` is the file `docker-compose.yml` reads via
+`env_file` and the file the wizard writes via `CERID_ENV_FILE=/host-env/.env`,
+which is the same `./.env` bind-mounted.)
+
+An install created before this has no key and runs with encryption off. The
+server logs a startup WARNING naming `CERID_ENCRYPTION_KEY`, and `GET /health`
+reports `invariants.encryption_key` with `ok: false` and `state` `absent`. That
+invariant does **not** lower the overall `status` and does not return 503
+(encryption is opt-in, and a restart cannot supply a key).
+
+A key that is set but malformed is different: `config/settings.py` turns sync
+encryption on whenever a key is set and raises `ConfigError` at import when no
+usable encryptor can be built, so the server stops at startup and `/health`
+never serves that state. The invariant's `malformed` state is only what a test,
+or a process that loaded the config without that hard fail, would see.
+
+To turn encryption on for an existing install:
+
+1. Generate a key: `python3 src/mcp/utils/encryption_key.py generate`
+   (standard library only), or the `cryptography` one-liner in the error text.
+2. Put it in the env file the stack reads, the repo-root `.env`:
+   `CERID_ENCRYPTION_KEY=<the key>` (or run
+   `python3 src/mcp/utils/encryption_key.py ensure-env .env`, which fills it
+   in only if absent/empty). If you keep `.env.age`, run `scripts/env-lock.sh`
+   afterwards so the encrypted copy carries the key.
+3. Restart the stack (`./scripts/start-cerid.sh`).
+4. Confirm `GET /health` shows `invariants.encryption_key.ok: true`.
+5. Back the key up separately. Losing it makes ciphertext unreadable.
+
+What happens to data already stored in plaintext once a key is set (no
+migration is performed, and there is no re-encrypt endpoint):
+
+- `decrypt` returns any value without the `enc:v1:` prefix unchanged
+  (`utils/encryption.py`, `FieldEncryptor.decrypt`), so old plaintext keeps
+  reading correctly.
+- Chroma chunk `summary` fields: stay plaintext until that document is
+  re-ingested (the ingest path encrypts on write, `ingestion.py`
+  `_encrypt_chroma_metadata`).
+- Per-user API keys in Neo4j: stay plaintext until the user saves the key
+  again with `PUT /auth/me/api-key`.
+- User-state sync files (settings, preferences, conversations): rewritten
+  encrypted on the next save of that file (`app/sync/user_state.py`
+  read-decrypt/modify/write-encrypt); untouched files stay plaintext. The KB
+  export bundle is never field-encrypted.
+- Conversely, never remove or change the key afterwards: values already
+  written as `enc:v1:` cannot be decrypted with another key.
 
 It deliberately does **not** cover Neo4j or Redis fields
 (`NEO4J_ENCRYPTED_FIELDS` / `REDIS_ENCRYPTED_FIELDS` are both empty lists).

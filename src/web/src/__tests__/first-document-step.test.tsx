@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 import { describe, it, expect, vi, beforeEach } from "vitest"
-import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
+import { render as rtlRender, screen, fireEvent, waitFor, act } from "@testing-library/react"
+import type { ReactElement } from "react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { axe } from "jest-axe"
 
 const queryKB = vi.fn().mockResolvedValue({ results: [{ content: "doc answer" }], total_results: 1, domains_searched: ["general"] })
@@ -34,6 +36,13 @@ const DEFAULT_STATE: FirstDocState = {
 }
 
 const onChange = vi.fn<(state: FirstDocState) => void>()
+
+// The step invalidates the shared knowledge-count queries after an ingest, so
+// it needs a QueryClient in scope.
+function render(ui: ReactElement) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return rtlRender(<QueryClientProvider client={client}>{ui}</QueryClientProvider>)
+}
 
 const DEFAULT_QUERY_RESULT = {
   results: [{ content: "doc answer" }],

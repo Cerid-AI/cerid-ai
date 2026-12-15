@@ -174,9 +174,16 @@ class TestParserRegistry:
     def test_new_extensions_in_config(self):
         import config
 
-        new_exts = {".eml", ".mbox", ".epub", ".rtf", ".tsv"}
+        new_exts = {".eml", ".mbox", ".rtf", ".tsv"}
         for ext in new_exts:
             assert ext in config.SUPPORTED_EXTENSIONS, f"{ext} not in SUPPORTED_EXTENSIONS"
+
+    def test_epub_stays_parseable_and_off_the_mass_pass(self):
+        import config
+        from app.parsers import PARSER_REGISTRY
+
+        assert ".epub" in PARSER_REGISTRY
+        assert ".epub" not in config.SUPPORTED_EXTENSIONS
 
     def test_parse_file_dispatches_eml(self, tmp_path):
         """parse_file correctly dispatches .eml to parse_eml."""

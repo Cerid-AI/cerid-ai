@@ -24,6 +24,7 @@ from typing import Any
 import sentry_sdk
 
 import config
+from core.privacy.store import get_span_store, mask_for_store, owner_key, store_ready
 
 logger = logging.getLogger("ai-companion.verified_memory")
 
@@ -155,6 +156,15 @@ async def promote_verified_facts(
         counts["skipped_forgotten"] = len(claims)
         return counts
 
+    # A memory is a derived pass: while the span registry is unusable its
+    # masking would miss known values, so nothing is promoted (as ingest holds).
+    from core.privacy.registry import known_values
+
+    known = known_values()
+    if not known.ready:
+        counts["held_registry_unavailable"] = len(claims)
+        return counts
+
     _SKIP_TYPES = {"ignorance", "evasion", "citation"}
 
     for raw_claim in claims:
@@ -218,12 +228,15 @@ async def promote_verified_facts(
             # same claim cannot both pass detect_memory_conflict and create
             # duplicate :Memory nodes. Keyed per-claim so unrelated claims
             # still promote in parallel.
+            # The memory's identity stays the claim as spoken; what is stored
+            # and compared against stored memories is the masked text.
+            stored_text, spans = mask_for_store(claim_text, known) if store_ready() else (claim_text, [])
             async with _claim_lock(claim_text):
                 # Dedup: check if equivalent memory already exists
                 from core.agents.memory import detect_memory_conflict
 
                 conflicts = await detect_memory_conflict(
-                    claim_text,
+                    stored_text,
                     chroma_client,
                     neo4j_driver,
                     similarity_threshold=0.90,  # Higher bar: near-duplicate
@@ -233,7 +246,7 @@ async def promote_verified_facts(
                     logger.debug(
                         "Verified fact already exists as memory (sim=%.3f): %s",
                         conflicts[0].get("similarity", 0),
-                        claim_text[:60],
+                        stored_text[:60],
                     )
                     continue
 
@@ -269,10 +282,12 @@ async def promote_verified_facts(
                     # since; promoting again must not bring it back as current.
                     counts["skipped_duplicate"] += 1
                     continue
+                if spans:
+                    get_span_store().record_spans(spans, owner_key("memory", memory_id), "conversations")
                 memory_id = create_memory_fn(neo4j_driver, {
                     "id": memory_id,
                     "conversation_id": report_id,
-                    "text": claim_text,
+                    "text": stored_text,
                     "memory_type": "empirical",
                     "source": "verification",
                     "confidence": confidence,
@@ -330,8 +345,8 @@ async def promote_verified_facts(
                     collection = chroma_client.get_or_create_collection(name=coll_name)
                     now_iso = datetime.now(timezone.utc).isoformat()
                     collection.upsert(
-                        ids=[verified_memory_row_id(memory_id, claim_text)],
-                        documents=[claim_text],
+                        ids=[verified_memory_row_id(memory_id, stored_text)],
+                        documents=[stored_text],
                         metadatas=[{
                             "artifact_id": memory_id,
                             **({"conversation_id": report_id} if report_id else {}),
@@ -360,7 +375,7 @@ async def promote_verified_facts(
                 counts["promoted"] += 1
                 logger.info(
                     "Promoted verified fact to memory (id=%s, conf=%.2f): %s",
-                    memory_id, confidence, claim_text[:80],
+                    memory_id, confidence, stored_text[:80],
                 )
 
         except Exception as exc:

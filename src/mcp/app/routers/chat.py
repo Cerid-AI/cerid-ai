@@ -32,6 +32,7 @@ from app.routers.models import DEFAULT_ASSIGNMENTS, _current_assignments
 from app.services.private_mode import strip_injected_context
 from core.routing.egress import EgressRefused
 from core.utils.swallowed import log_swallowed_error
+from core.utils.tracing import local_run_headers
 
 logger = logging.getLogger("ai-companion.chat")
 
@@ -267,6 +268,23 @@ def _looks_local_model_id(bare_model: str) -> bool:
     return True
 
 
+_LOCAL_DISPATCH_KEY = "local"  # pragma: allowlist secret — Bearer sentinel, not a real key
+
+
+def _outbound_messages(messages: list[_ChatMessage], *, local: bool) -> list[_ChatMessage]:
+    """The masked cloud fallback: a cloud provider sees every definite span masked."""
+    if local:
+        return messages
+    from core.privacy.registry import known_values
+    from core.privacy.spans import mask_for_cloud
+    from core.routing.egress import EgressRefused
+
+    known = known_values()
+    if not known.ready:
+        raise EgressRefused("chat", f"the span registry is unavailable ({known.reason})")
+    return [_ChatMessage(role=m.role, content=mask_for_cloud(m.content, known)) for m in messages]
+
+
 def _resolve_chat_dispatch(bare_model: str, openrouter_key: str) -> tuple[str, str, str, str]:
     """Resolve ``(base_url, api_key, send_model, wire)`` for a chat completion.
 
@@ -294,7 +312,7 @@ def _resolve_chat_dispatch(bare_model: str, openrouter_key: str) -> tuple[str, s
     if local_ready and _looks_local_model_id(bare_model):
         base = local_backend_url().rstrip("/")
         # Ollama + quenchforge expose OpenAI-compatible completions under /v1.
-        return f"{base}/v1", "local", send_model, "openai"  # pragma: allowlist secret — Bearer sentinel, not a real key
+        return f"{base}/v1", _LOCAL_DISPATCH_KEY, send_model, "openai"
 
     require_cloud_egress(f"chat with {bare_model}")
     target = byok_target(bare_model)
@@ -439,6 +457,12 @@ async def _success_gen(
                 prompt_tokens = usage_data.get("prompt_tokens", 0)
                 completion_tokens = usage_data.get("completion_tokens", 0)
                 if prompt_tokens or completion_tokens:
+                    try:
+                        from app.observability.estate_metrics import observe_model_usage
+
+                        observe_model_usage(bare_model, prompt_tokens, completion_tokens)
+                    except Exception as exc:  # noqa: BLE001 — metrics are best-effort
+                        log_swallowed_error("app.routers.chat.success_gen.model_usage", exc)
                     cost = estimate_cost(bare_model, prompt_tokens, completion_tokens)
                     collector = get_metrics_collector()
                     # UX-10: tags drive the spend-attribution surfaces —
@@ -555,6 +579,14 @@ async def _anthropic_stream_translate(
             log_swallowed_error("app.routers.chat.anthropic_stream.upstream_close", exc)
         if usage["prompt_tokens"] or usage["completion_tokens"]:
             try:
+                from app.observability.estate_metrics import observe_model_usage
+
+                observe_model_usage(
+                    bare_model, usage["prompt_tokens"], usage["completion_tokens"]
+                )
+            except Exception as exc:  # noqa: BLE001 — metrics are best-effort
+                log_swallowed_error("app.routers.chat.anthropic_stream.model_usage", exc)
+            try:
                 from utils.metrics import estimate_cost, get_metrics_collector
                 cost = estimate_cost(
                     bare_model, usage["prompt_tokens"], usage["completion_tokens"]
@@ -654,6 +686,14 @@ async def _gemini_stream_translate(
             log_swallowed_error("app.routers.chat.gemini_stream.upstream_close", exc)
         if usage["prompt_tokens"] or usage["completion_tokens"]:
             try:
+                from app.observability.estate_metrics import observe_model_usage
+
+                observe_model_usage(
+                    bare_model, usage["prompt_tokens"], usage["completion_tokens"]
+                )
+            except Exception as exc:  # noqa: BLE001 — metrics are best-effort
+                log_swallowed_error("app.routers.chat.gemini_stream.model_usage", exc)
+            try:
                 from utils.metrics import estimate_cost, get_metrics_collector
                 cost = estimate_cost(
                     bare_model, usage["prompt_tokens"], usage["completion_tokens"]
@@ -686,15 +726,16 @@ async def _attempt_stream(
     # SSE shape (translated back to OpenAI SSE on success); openai/xai + OpenRouter
     # share the OpenAI wire. No BYOK → OpenRouter path unchanged.
     base_url, dispatch_key, send_model, wire = _resolve_chat_dispatch(bare_model, effective_key)
+    messages = _outbound_messages(req.messages, local=dispatch_key == _LOCAL_DISPATCH_KEY)
 
     client = _get_chat_client()
     if wire == "anthropic":
         from core.routing.provider_state import ANTHROPIC_VERSION
 
-        system_parts = [m.content for m in req.messages if m.role == "system" and m.content]
+        system_parts = [m.content for m in messages if m.role == "system" and m.content]
         convo = [
             {"role": m.role, "content": m.content}
-            for m in req.messages
+            for m in messages
             if m.role != "system"
         ]
         anthropic_payload: dict = {
@@ -716,17 +757,18 @@ async def _attempt_stream(
         }
         if request_id:
             headers["X-Request-ID"] = request_id
+        headers.update(local_run_headers(base_url))
         req_obj = client.build_request(
             "POST", f"{base_url}/messages", json=anthropic_payload, headers=headers,
         )
     elif wire == "gemini":
-        system_parts = [m.content for m in req.messages if m.role == "system" and m.content]
+        system_parts = [m.content for m in messages if m.role == "system" and m.content]
         contents = [
             {
                 "role": "model" if m.role == "assistant" else "user",
                 "parts": [{"text": m.content}],
             }
-            for m in req.messages
+            for m in messages
             if m.role != "system"
         ]
         gen_config: dict = {
@@ -746,6 +788,7 @@ async def _attempt_stream(
         }
         if request_id:
             headers["X-Request-ID"] = request_id
+        headers.update(local_run_headers(base_url))
         req_obj = client.build_request(
             "POST",
             f"{base_url}/models/{send_model}:streamGenerateContent?alt=sse",
@@ -755,7 +798,7 @@ async def _attempt_stream(
     else:
         payload_dict: dict = {
             "model": send_model,
-            "messages": [{"role": m.role, "content": m.content} for m in req.messages],
+            "messages": [{"role": m.role, "content": m.content} for m in messages],
             "temperature": req.temperature,
             "stream": True,
         }
@@ -774,6 +817,7 @@ async def _attempt_stream(
             headers["X-Title"] = "Cerid AI"
         if request_id:
             headers["X-Request-ID"] = request_id
+        headers.update(local_run_headers(base_url))
         req_obj = client.build_request(
             "POST", f"{base_url}/chat/completions", json=payload_dict, headers=headers,
         )

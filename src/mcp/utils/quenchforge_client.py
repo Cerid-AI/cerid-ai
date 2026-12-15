@@ -58,6 +58,7 @@ import httpx
 from core.utils.circuit_breaker import get_breaker
 from core.utils.loop_local import LoopLocal
 from core.utils.swallowed import log_swallowed_error
+from core.utils.tracing import attach_local_tracing_async
 
 logger = logging.getLogger("ai-companion.quenchforge")
 
@@ -122,6 +123,7 @@ async def _get_client() -> httpx.AsyncClient:
             _client = httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0, connect=5.0),
                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                event_hooks={"request": [attach_local_tracing_async]},
             )
             _client_loop = current_loop
     return _client
@@ -188,6 +190,7 @@ async def _post_with_retry_after(
     client: httpx.AsyncClient,
     url: str,
     json_body: dict,
+    timeout: httpx.Timeout | None = None,
 ) -> dict:
     """POST, backing off only when the gateway actually asks us to.
 
@@ -215,7 +218,12 @@ async def _post_with_retry_after(
     slots get bypassed.
     """
     for attempt in range(_MAX_503_RETRIES + 1):
-        resp = await client.post(url, json=json_body)
+        # None must not be forwarded: httpx treats an explicit timeout=None
+        # as "no timeout", which would drop the client's 30s default.
+        post_kwargs: dict = {}
+        if timeout is not None:
+            post_kwargs["timeout"] = timeout
+        resp = await client.post(url, json=json_body, **post_kwargs)
         if not _is_retryable_unavailable(resp) or attempt == _MAX_503_RETRIES:
             _raise_with_detail(resp)
             return resp.json()
@@ -254,6 +262,9 @@ def is_rerank_provider_quenchforge() -> bool:
 async def quenchforge_embed(
     texts: list[str],
     is_query: bool = False,
+    *,
+    through_breaker: bool = True,
+    timeout: httpx.Timeout | None = None,
 ) -> list[list[float]]:
     """Embed texts via Quenchforge's OpenAI-compatible /v1/embeddings.
 
@@ -267,6 +278,13 @@ async def quenchforge_embed(
     the model treats both identically.  If the configured Quenchforge
     embedding model requires asymmetric prompting, the operator must
     pre-prefix client-side.
+
+    ``timeout`` overrides the shared client's 30s read for this call.
+    Boot warm-up passes a longer read so a cold model load can finish on
+    the socket the server is already holding open; callers that omit it
+    keep the client default. ``through_breaker`` is false only for that
+    warm-up's probes, which are not evidence the slot is dead and must
+    not spend the breaker's failure budget.
     """
     _ = is_query  # accepted for symmetry
     # Per-workload breaker — isolated from chat/rerank so a slow chat slot's
@@ -290,9 +308,10 @@ async def quenchforge_embed(
         return await _post_with_retry_after(
             client, f"{url}/v1/embeddings",
             {"model": model, "input": texts},
+            timeout=timeout,
         )
 
-    data = await breaker.call(_call)
+    data = await breaker.call(_call) if through_breaker else await _call()
     latency_ms = (time.perf_counter() - t0) * 1000
 
     # OpenAI wire: {"data": [{"embedding": [...], "index": 0}, ...]}

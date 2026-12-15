@@ -11,7 +11,10 @@
       "tool_format": "harmony"
     }
   },
+  "aliases": {
+    "llama3.2:3b": "small"
+  },
   "tiers": {
-    "heavy": {"max_active": 1, "prompt_cache_gib": 16, "prefill_chunk": 512}
+    "heavy": {"max_active": 1, "prompt_cache_gib": 8, "prefill_chunk": 512, "max_prompt_tokens": 131072}
   }
 }

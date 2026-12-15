@@ -125,7 +125,6 @@ def stores(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("core.agents.query_agent.multi_domain_query", AsyncMock(return_value=results))
     monkeypatch.setattr("app.deps.get_chroma", MagicMock())
     monkeypatch.setattr("utils.domain_privacy.owner_domains", lambda: ["finance", "conversations", "projects"])
-    monkeypatch.setattr("utils.domain_privacy.sensitive_domains_opted_in", lambda: False)
     monkeypatch.setattr(
         "core.retrieval.graphrag_retriever.entity_neighborhood_artifact_ids", lambda d, ids, top_k: [(B, 3)],
     )

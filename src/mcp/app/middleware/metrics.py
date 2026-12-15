@@ -124,5 +124,29 @@ class MetricsMiddleware(BaseHTTPMiddleware):
                 1.0,
                 {"path": path},
             ))
+            try:
+                from app.observability.estate_metrics import observe_cache_lookup
+
+                observe_cache_lookup("hit" if is_hit else "miss")
+            except Exception as exc:
+                from core.utils.swallowed import log_swallowed_error
+
+                log_swallowed_error("app.middleware.metrics.estate_cache", exc)
+
+        try:
+            route = request.scope.get("route")
+            template = getattr(route, "path", None) or "unmatched"
+            from app.observability.estate_metrics import observe_http_request
+
+            observe_http_request(
+                request.method,
+                template,
+                response.status_code,
+                elapsed_ms / 1000.0,
+            )
+        except Exception as exc:
+            from core.utils.swallowed import log_swallowed_error
+
+            log_swallowed_error("app.middleware.metrics.estate_http", exc)
 
         return response

@@ -16,6 +16,36 @@ import vm from 'node:vm'
 
 const execFileAsync = promisify(execFile)
 const SCRIPT = path.resolve(__dirname, '..', '..', 'docker-entrypoint.sh')
+const PYPROJECT = path.resolve(__dirname, '..', '..', '..', '..', 'pyproject.toml')
+
+/** [project].version — the same field the entrypoint's awk reads. */
+function productVersion(): string {
+  const toml = readFileSync(PYPROJECT, 'utf8')
+  let inProject = false
+  for (const line of toml.split('\n')) {
+    if (/^\[project\]\s*$/.test(line)) {
+      inProject = true
+      continue
+    }
+    if (line.startsWith('[')) {
+      if (inProject) break
+      continue
+    }
+    if (!inProject) continue
+    const match = line.match(/^version\s*=\s*["']([^"']+)["']/)
+    if (match?.[1]) return match[1]
+  }
+  throw new Error(`${PYPROJECT} has no [project].version`)
+}
+
+function readEmittedEnv(dir: string): Record<string, string> {
+  const emitted = readFileSync(path.join(dir, 'env-config.js'), 'utf8')
+  const context: { window: { __ENV__?: Record<string, string> } } = { window: {} }
+  vm.createContext(context)
+  new vm.Script(emitted).runInContext(context)
+  if (!context.window.__ENV__) throw new Error('env-config.js did not set window.__ENV__')
+  return context.window.__ENV__
+}
 
 const tempDirs: string[] = []
 
@@ -47,6 +77,33 @@ afterEach(() => {
 })
 
 describe('docker-entrypoint.sh', () => {
+  it('writes the release version from pyproject.toml when VITE_APP_VERSION is unset', async () => {
+    const { dir, env } = setup()
+
+    await execFileAsync('sh', [SCRIPT], { cwd: dir, env })
+
+    expect(readEmittedEnv(dir).VITE_APP_VERSION).toBe(productVersion())
+  })
+
+  it('writes the release version from pyproject.toml when VITE_APP_VERSION is empty', async () => {
+    const { dir, env } = setup()
+
+    await execFileAsync('sh', [SCRIPT], { cwd: dir, env: { ...env, VITE_APP_VERSION: '' } })
+
+    expect(readEmittedEnv(dir).VITE_APP_VERSION).toBe(productVersion())
+  })
+
+  it('keeps an explicit VITE_APP_VERSION', async () => {
+    const { dir, env } = setup()
+
+    await execFileAsync('sh', [SCRIPT], {
+      cwd: dir,
+      env: { ...env, VITE_APP_VERSION: '9.9.9-explicit' },
+    })
+
+    expect(readEmittedEnv(dir).VITE_APP_VERSION).toBe('9.9.9-explicit')
+  })
+
   it('emits hostile env values as inert, verbatim data in env-config.js', async () => {
     const { dir, env } = setup()
     const hostile = {

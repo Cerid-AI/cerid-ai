@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.agents.inbox_actions import PIN_HITS, PROVIDER_TOOLS
+from core.privacy.store import mask_and_keep
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -72,6 +73,11 @@ CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY,
     decision_id TEXT NOT NULL,
     command_json TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS held_receipt_text (
+    decision_id TEXT PRIMARY KEY,
+    fields_enc TEXT NOT NULL,
     created TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sync_cursors (
@@ -220,7 +226,7 @@ class InboxLedger:
                     fields["band"],
                     fields.get("model", ""),
                     confidence,
-                    json.dumps(receipt),
+                    _receipt_json(conn, decision_id, receipt),
                     fields.get("mailbox_before", ""),
                     json.dumps(artifacts),
                     created,
@@ -253,9 +259,35 @@ class InboxLedger:
         with self._connect() as conn:
             conn.execute(
                 "UPDATE decisions SET status=?, receipt_json=? WHERE id=?",
-                (status, json.dumps(receipt), decision_id),
+                (status, _receipt_json(conn, decision_id, receipt), decision_id),
             )
             conn.commit()
+
+    def release_held_receipts(self) -> int:
+        """Mask receipt text held while the span registry was unusable and put it
+        back on its decision. Nothing moves until the registry is usable again."""
+        from core.privacy.registry import known_values
+        from core.privacy.store import store_ready
+        from utils.encryption import decrypt_field
+
+        known = known_values()
+        if not known.ready or not store_ready():
+            return 0
+        released = 0
+        with self._connect() as conn:
+            for row in conn.execute("SELECT decision_id, fields_enc FROM held_receipt_text").fetchall():
+                texts = json.loads(decrypt_field(row["fields_enc"]))
+                masked = {k: mask_and_keep(v, domain="inbox", known=known) for k, v in texts.items()}
+                current = conn.execute("SELECT receipt_json FROM decisions WHERE id=?", (row["decision_id"],)).fetchone()
+                if current is not None:
+                    conn.execute(
+                        "UPDATE decisions SET receipt_json=? WHERE id=?",
+                        (json.dumps({**_receipt_dict(current["receipt_json"]), **masked}), row["decision_id"]),
+                    )
+                conn.execute("DELETE FROM held_receipt_text WHERE decision_id=?", (row["decision_id"],))
+                released += 1
+            conn.commit()
+        return released
 
     def set_mailbox_before(self, decision_id: str, mailbox: str) -> None:
         with self._connect() as conn:
@@ -584,6 +616,36 @@ _ACCOUNT_FIELDS = (
     "last_apply",
     "last_rejection",
 )
+
+
+# Mail text a receipt carries. Payees and amounts are ordinary and stay as
+# written; a definite span (an account or card number, an SSN) is masked. The
+# draft body is not: it is the reply the apply step writes into the mailbox.
+_RECEIPT_TEXT_KEYS = frozenset({"subject", "classification_reason", "excerpt", "snippet"})
+
+
+def _receipt_json(conn: sqlite3.Connection, decision_id: str, receipt: dict) -> str:
+    """The receipt to store, its mail text masked. While the span registry is
+    unusable that text is held, encrypted, in ``held_receipt_text`` and left off
+    the receipt; ``release_held_receipts`` (the release sweep) puts it back masked.
+    A new receipt for the decision replaces whatever was held for the old one."""
+    from core.privacy.registry import known_values
+    from core.privacy.store import store_ready
+    from utils.encryption import encrypt_field
+
+    texts = {k: v for k, v in receipt.items() if k in _RECEIPT_TEXT_KEYS and isinstance(v, str) and v}
+    conn.execute("DELETE FROM held_receipt_text WHERE decision_id=?", (decision_id,))
+    known = known_values()
+    if texts and store_ready() and not known.ready:
+        conn.execute(
+            "INSERT INTO held_receipt_text (decision_id, fields_enc, created) VALUES (?, ?, ?)",
+            (decision_id, encrypt_field(json.dumps(texts)), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        return json.dumps({k: v for k, v in receipt.items() if k not in texts})
+    return json.dumps({
+        k: mask_and_keep(v, domain="inbox", known=known) if k in texts else v
+        for k, v in receipt.items()
+    })
 
 
 def _account(row: sqlite3.Row | None) -> dict:

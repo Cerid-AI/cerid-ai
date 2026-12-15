@@ -28,6 +28,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 _ORIGINAL_ENV_CONTENT = "# pre-existing\nARCHIVE_PATH=/original/archive\n"
+# A configured instance needs a usable key. Built at runtime.
+_CONFIGURED_OPENROUTER_KEY = "sk-or-v1-" + ("a" * 48)  # pragma: allowlist secret
 
 # Every env var the configure endpoint may inject into os.environ during a
 # forced apply — snapshot/restored around each test so nothing leaks.
@@ -88,7 +90,7 @@ class TestConfigureGuard:
     def test_configured_instance_without_force_is_409_and_untouched(
         self, setup_ctx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-live")  # pragma: allowlist secret
+        monkeypatch.setenv("OPENROUTER_API_KEY", _CONFIGURED_OPENROUTER_KEY)
 
         resp = setup_ctx.client.post(
             "/setup/configure",
@@ -107,7 +109,7 @@ class TestConfigureGuard:
     def test_configured_instance_with_force_applies(
         self, setup_ctx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     ) -> None:
-        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-live")  # pragma: allowlist secret
+        monkeypatch.setenv("OPENROUTER_API_KEY", _CONFIGURED_OPENROUTER_KEY)
         new_archive = tmp_path / "new-archive"
         new_archive.mkdir()
 

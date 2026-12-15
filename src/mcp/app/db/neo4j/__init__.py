@@ -7,8 +7,9 @@ __all__ = [
     # schema
     "init_schema",
     # artifacts
-    "create_artifact", "delete_artifact", "find_artifact_by_filename",
-    "find_artifact_by_external_id", "find_artifact_by_source_path", "link_upload", "get_artifact_versions",
+    "UNKNOWN_WRITER", "add_writer", "claim_removal", "release_removal", "create_artifact", "delete_artifact", "find_artifact_by_filename",
+    "find_artifact_by_external_id", "find_artifact_by_permanode_id", "find_artifact_by_source_path",
+    "get_artifact_citation", "bind_permanode_id", "link_upload", "get_artifact_versions",
     "update_artifact", "get_artifact", "get_quality_scores",
     "get_verification_report", "save_verification_report",
     "count_artifacts", "list_artifacts", "recategorize_artifact", "set_artifact_properties",
@@ -32,19 +33,26 @@ __all__ = [
 ]
 
 from app.db.neo4j.artifacts import (  # noqa: F401,E402
+    UNKNOWN_WRITER,
+    add_writer,
+    bind_permanode_id,
+    claim_removal,
     count_artifacts,
     create_artifact,
     delete_artifact,
     find_artifact_by_external_id,
     find_artifact_by_filename,
+    find_artifact_by_permanode_id,
     find_artifact_by_source_path,
     get_artifact,
+    get_artifact_citation,
     get_artifact_versions,
     get_quality_scores,
     get_verification_report,
     link_upload,
     list_artifacts,
     recategorize_artifact,
+    release_removal,
     save_verification_report,
     set_artifact_properties,
     update_artifact,

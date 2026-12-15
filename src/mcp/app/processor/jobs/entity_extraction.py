@@ -163,10 +163,27 @@ class EntityExtractionJob(BaseJob):
             )
             return {"skipped": "artifact_not_found"}
 
+        # Entities are read across domains: a read-locked domain feeds none,
+        # and text stored unmasked waits for the span sweep.
+        from core.privacy.store import derived_blocked
+
+        blocked = await asyncio.to_thread(derived_blocked, self._artifact_id, domain)
+        if blocked:
+            logger.info(
+                "entity_extraction.skipped artifact=%s reason=%s", self._artifact_id, blocked,
+            )
+            return {"entities_upserted": 0, "edges_upserted": 0, "skipped": blocked}
+
         chunk_ids, docs, metadatas = await asyncio.to_thread(
             self._fetch_chunks, chroma_client, collection_name(domain), self._artifact_id
         )
         await progress_cb(0.3)
+
+        if any((m or {}).get("derived_held") == "true" for m in metadatas):
+            logger.info(
+                "entity_extraction.skipped artifact=%s reason=%s", self._artifact_id, "enrichment_pending",
+            )
+            return {"entities_upserted": 0, "edges_upserted": 0, "skipped": "enrichment_pending"}
 
         if not chunk_ids:
             logger.info(

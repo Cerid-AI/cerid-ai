@@ -109,28 +109,33 @@ def test_i02_dedup_check(kb_cleanup: KbCleanup):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.p1
-def test_i03_settings_roundtrip():
-    with _client() as c:
-        # Save original
-        original_resp = c.get("/settings")
-        assert original_resp.status_code == 200, f"GET /settings failed: {original_resp.text}"
-        original_val = original_resp.json().get("enable_feedback_loop")
+def test_i03_settings_roundtrip(client: httpx.Client, settings_restore: None) -> None:
+    """I-03: a settings value round-trips.
 
-        # Update — toggle the feedback loop setting
-        new_val = not bool(original_val)
-        patch_resp = c.patch("/settings", json={"enable_feedback_loop": new_val})
-        assert patch_resp.status_code == 200, f"PATCH /settings failed: {patch_resp.text}"
+    The PATCH that puts the value back still moves ``updated_at``.
+    ``settings_restore`` writes the pre-test document, stamp included, after
+    this returns or raises.
+    """
+    del settings_restore
+    original_resp = client.get("/settings")
+    assert original_resp.status_code == 200, f"GET /settings failed: {original_resp.text}"
+    original_val = original_resp.json().get("enable_feedback_loop")
 
-        # Verify
-        verify_resp = c.get("/settings")
-        assert verify_resp.status_code == 200
-        assert verify_resp.json().get("enable_feedback_loop") == new_val, (
-            f"Setting not updated: {verify_resp.json()}"
-        )
+    # Update — toggle the feedback loop setting
+    new_val = not bool(original_val)
+    patch_resp = client.patch("/settings", json={"enable_feedback_loop": new_val})
+    assert patch_resp.status_code == 200, f"PATCH /settings failed: {patch_resp.text}"
 
-        # Restore
-        restore_resp = c.patch("/settings", json={"enable_feedback_loop": original_val})
-        assert restore_resp.status_code == 200, f"Restore failed: {restore_resp.text}"
+    # Verify
+    verify_resp = client.get("/settings")
+    assert verify_resp.status_code == 200
+    assert verify_resp.json().get("enable_feedback_loop") == new_val, (
+        f"Setting not updated: {verify_resp.json()}"
+    )
+
+    # Value restore. The fixture then puts updated_at back to the snapshot.
+    restore_resp = client.patch("/settings", json={"enable_feedback_loop": original_val})
+    assert restore_resp.status_code == 200, f"Restore failed: {restore_resp.text}"
 
 
 # ---------------------------------------------------------------------------
