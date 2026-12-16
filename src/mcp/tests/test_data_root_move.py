@@ -133,7 +133,7 @@ case "$1" in
   run)
     for a in "$@"; do
       case "$a" in
-        *:/vm-check:ro|*:/vm-check) stat -f '%z' "${a%%:*}"; exit 0 ;;
+        *:/vm-check:ro|*:/vm-check) wc -c < "${a%%:*}" | tr -d '[:space:]'; exit 0 ;;
       esac
     done
     exit 1
@@ -309,11 +309,9 @@ def test_full_cutover(rig):
 
 def test_vm_that_cannot_see_the_copy_rolls_back_before_the_new_root(rig):
     docker = rig.stub / "bin/docker"
-    text = docker.read_text().replace(
-        '*:/vm-check:ro|*:/vm-check) stat -f \'%z\' "${a%%:*}"; exit 0 ;;',
-        "*:/vm-check:ro|*:/vm-check) echo 1; exit 0 ;;",
-    )
-    docker.write_text(text)
+    stub_line = """*:/vm-check:ro|*:/vm-check) wc -c < "${a%%:*}" | tr -d '[:space:]'; exit 0 ;;"""
+    assert stub_line in docker.read_text()
+    docker.write_text(docker.read_text().replace(stub_line, "*:/vm-check:ro|*:/vm-check) echo 1; exit 0 ;;"))
     assert rig.run().returncode == 1
     doc = rig.doc()
     assert doc["rolled_back"] is True and doc["rollback_ok"] is True

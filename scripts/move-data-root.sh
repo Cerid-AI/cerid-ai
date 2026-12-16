@@ -292,9 +292,10 @@ write_status
 # store while the host directory holds the real files.
 PHASE="vm-visibility"; write_status
 for s in "${STORES[@]}"; do
-    host_file="$(find "$DEST_ROOT/$s" -type f -print0 | xargs -0 stat -f '%z %N' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+    # wc -c, not stat: BSD and GNU stat take different flags, and the test runs on Linux.
+    host_file="$(find "$DEST_ROOT/$s" -type f -exec wc -c {} \; 2>/dev/null | sort -n | tail -n 1 | sed -E 's/^ *[0-9]+ //')"
     [ -n "$host_file" ] || fail true "no file in $s to check that the VM can see the copy"
-    host_sz="$(stat -f '%z' "$host_file")"
+    host_sz="$(wc -c < "$host_file" | tr -d '[:space:]')"
     vm_sz="$(docker run --rm --entrypoint stat -v "$host_file:/vm-check:ro" \
         "${CERID_MOVE_STAT_IMAGE:-chromadb/chroma:1.5.9}" -c %s /vm-check 2>/dev/null | tr -d '[:space:]' || true)"
     if [ -z "$vm_sz" ] || [ "$vm_sz" != "$host_sz" ]; then
