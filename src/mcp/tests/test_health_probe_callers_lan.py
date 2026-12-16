@@ -202,7 +202,8 @@ def test_pro_feature_gate_authenticates_from_the_operator_env(lan_server, tmp_pa
     """
     (tmp_path / ".env").write_text(f"CERID_API_KEY={LAN_API_KEY}\n")
     out = _run_pro_feature_gate(lan_server, tmp_path)
-    assert "401" not in out, out
+    # A status, not the bare digits: the random port can contain 401.
+    assert not re.search(r"HTTP (Error )?40[13]\b", out), out
     assert "requires an API key" not in out, out
 
 
