@@ -5,8 +5,9 @@
 The script's ``--home`` override is the install directory. A full run also
 builds a venv and execs install.py, which loads a launchd agent, so these
 tests put a stub ``uv`` first on ``PATH``. The stub satisfies the venv and
-package steps and exits before install.py. Nothing here touches
-``~/.local/share/cerid-mlx``.
+package steps and exits before install.py. A stub ``uname`` reports an
+Apple-silicon Mac, so the stamp is tested on the Linux CI runner too. Nothing
+here touches ``~/.local/share/cerid-mlx``.
 """
 
 from __future__ import annotations
@@ -30,12 +31,21 @@ fi
 exit 0
 """
 
+_UNAME = """#!/bin/sh
+case "$1" in
+  -s) echo Darwin ;;
+  -m) echo arm64 ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac
+"""
+
 
 def _stub_uv(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    uv = directory / "uv"
-    uv.write_text(_UV)
-    uv.chmod(0o755)
+    for name, body in (("uv", _UV), ("uname", _UNAME)):
+        stub = directory / name
+        stub.write_text(body)
+        stub.chmod(0o755)
 
 
 def _run(script: Path, home: Path, stub_dir: Path, ceiling: Path) -> subprocess.CompletedProcess[str]:
